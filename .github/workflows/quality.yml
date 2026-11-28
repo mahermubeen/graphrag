@@ -59,7 +59,7 @@ jobs:
 
       # ---------- Python (uv: dependency groups + lockfile)
       - if: hashFiles('pyproject.toml') != ''
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
       - if: hashFiles('pyproject.toml') != ''
         name: Install Python dependencies and tools
         run: uv sync --frozen && echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
