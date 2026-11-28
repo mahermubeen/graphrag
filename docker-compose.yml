@@ -1,16 +1,17 @@
 # Local stack: Postgres + pgvector, Redis, the API and the ingest worker.
 #   cp .env.example .env   # add your OpenRouter key
-#   docker compose up --build -d
-#   docker compose run --rm api graphrag migrate
+#   docker compose up --build -d      # runs migrations first, then the API and worker
 #   docker compose run --rm api graphrag create-workspace demo
 x-app: &app
   build: .
-  env_file: .env
+  env_file:
+    - path: .env
+      required: false # settings fall back to defaults; queries need the OpenRouter key
   environment:
     GRAPHRAG_DATABASE_URL: postgresql://graphrag:graphrag@db:5432/graphrag
     GRAPHRAG_REDIS_URL: redis://redis:6379/0
   depends_on:
-    db: { condition: service_healthy }
+    migrate: { condition: service_completed_successfully }
     redis: { condition: service_started }
   read_only: true
   tmpfs: [/tmp]
@@ -31,6 +32,14 @@ services:
   redis:
     image: redis:8-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+
+  # one-shot: applies migrations (advisory-locked, idempotent) before api and worker start
+  migrate:
+    <<: *app
+    command: ["graphrag", "migrate"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
 
   api:
     <<: *app

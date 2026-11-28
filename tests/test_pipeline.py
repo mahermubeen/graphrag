@@ -15,7 +15,7 @@ from graphrag.answer import NOT_FOUND, QueryService
 from graphrag.budget import Budget, BudgetExceeded
 from graphrag.db import Conn, system_tx, tenant_tx
 from graphrag.documents import parse_upload
-from graphrag.ingest import Ingestor
+from graphrag.ingest import Ingestor, reclaim_stale
 from graphrag.llm import LLMError
 from tests.conftest import Pool, TwoWorkspaces, one
 from tests.fakes import FakeChat, FakeEmbedder
@@ -212,3 +212,81 @@ def test_rls_keeps_retrieval_inside_the_workspace(pool: Pool, two_workspaces: Tw
     ingest_all(ing, b, {"incidents.md": INCIDENTS})
     r = qs.ask(a, "INC-7 affected Billing Service", "graphrag")
     assert r.retrieved == [] and r.refused
+
+
+def test_retry_does_not_re_extract_chunks_without_entities(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
+    (ws, _), _ = two_workspaces
+    ing, _, chat, _ = make(pool)
+    sub = ing.submit(ws, "handbook.md", parse_upload("handbook.md", FILLER.encode()))  # no relations in it
+    with tenant_tx(pool, ws) as conn:  # simulate a crash after extraction, before "ready"
+        conn.execute("update documents set status = 'pending' where id = %s", (sub.id,))
+    assert ing.process(ws, sub.id) == "ready"
+    first = chat.calls.count("knowledge_graph")
+    with tenant_tx(pool, ws) as conn:
+        conn.execute("update documents set status = 'pending' where id = %s", (sub.id,))
+    assert ing.process(ws, sub.id) == "ready"
+    assert first > 0 and chat.calls.count("knowledge_graph") == first  # nothing paid twice
+
+
+def test_interrupted_processing_is_reclaimed(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
+    (ws, _), _ = two_workspaces
+    ing, _, _, _ = make(pool)
+    sub = ing.submit(ws, "teams.md", parse_upload("teams.md", TEAMS.encode()))
+    with tenant_tx(pool, ws) as conn:
+        conn.execute(
+            "update documents set status = 'processing', processing_started_at = now() - interval '1 hour'"
+            " where id = %s",
+            (sub.id,),
+        )
+    fresh = ing.submit(ws, "incidents.md", parse_upload("incidents.md", INCIDENTS.encode()))
+    with tenant_tx(pool, ws) as conn:
+        conn.execute(
+            "update documents set status = 'processing', processing_started_at = now() where id = %s",
+            (fresh.id,),
+        )
+    assert reclaim_stale(pool, older_than_minutes=15) >= 1
+    with tenant_tx(pool, ws) as conn:
+        rows = {
+            str(r["id"]): r["status"]
+            for r in conn.execute(
+                "select id, status from documents where id = any(%s)", ([sub.id, fresh.id],)
+            )
+        }
+    assert rows[str(sub.id)] == "pending"  # stale one reclaimed
+    assert rows[str(fresh.id)] == "processing"  # recent one left alone
+    assert ing.process(ws, sub.id) == "ready"
+
+
+def test_delete_removes_document_graph_and_orphan_entities(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
+    (ws, _), (other, _) = two_workspaces
+    ing, _, _, _ = make(pool)
+    ingest_all(ing, ws, {"teams.md": TEAMS, "incidents.md": INCIDENTS})
+    with tenant_tx(pool, ws) as conn:
+        doc = one(conn.execute("select id from documents where title = 'incidents.md'").fetchone())["id"]
+    assert ing.delete(other, UUID(str(doc))) == "not_found"  # other workspace can't delete it
+    assert ing.delete(ws, UUID(str(doc))) == "deleted"
+    with tenant_tx(pool, ws) as conn:
+        names = {r["name"] for r in conn.execute("select name from entities").fetchall()}
+        n_chunks = one(
+            conn.execute("select count(*) as n from chunks where document_id = %s", (doc,)).fetchone()
+        )
+    assert "INC-7" not in names  # only mentioned by the deleted document
+    assert "Billing Service" in names  # still mentioned by teams.md
+    assert n_chunks["n"] == 0
+    assert ing.delete(ws, UUID(str(doc))) == "not_found"
+
+
+def test_delete_refuses_while_processing(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
+    (ws, _), _ = two_workspaces
+    ing, _, _, _ = make(pool)
+    sub = ing.submit(ws, "teams.md", parse_upload("teams.md", TEAMS.encode()))
+    with tenant_tx(pool, ws) as conn:
+        conn.execute("update documents set status = 'processing' where id = %s", (sub.id,))
+    assert ing.delete(ws, sub.id) == "busy"
+
+
+def test_timestamps_are_utc(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
+    (ws, _), _ = two_workspaces
+    with tenant_tx(pool, ws) as conn:
+        tz = one(conn.execute("show timezone").fetchone())
+    assert tz["TimeZone"] == "UTC"

@@ -44,6 +44,9 @@ flowchart LR
 6. Prompt: delimited `<source id="cN">` blocks + graph facts from visible sources only; strict JSON schema answer.
 7. Validate: pydantic shape, citations ⊆ sent IDs, else refusal. Record usage (tokens, cost) in the same tenant.
 
+## Ingest lifecycle
+`pending` → (atomic claim, `processing_started_at` set) `processing` → `ready` or `failed`. Budget stops park the document back at `pending`. The worker returns documents stuck in `processing` for more than 15 minutes to `pending`. Each chunk gets `extracted_at` once extracted, so a retry never pays twice for the same chunk. Documents being processed can't be deleted (409).
+
 ## Data model and access control
 `workspaces` ← `api_keys`, `documents` ← `chunks` (tsvector GIN, vector HNSW) ← `chunk_entities` → `entities` ← `relations` (src, dst, type, evidence chunk), `usage`. Every table has `workspace_id` (or is `workspaces`), RLS enabled, and policy `workspace_id = app_workspace_id()` with `WITH CHECK`. Requests run as `graphrag_app` (no `BYPASSRLS`, not owner). See ADR 0002.
 

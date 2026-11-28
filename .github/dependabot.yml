@@ -1,7 +1,7 @@
 # ai-repo-kit: generated from the stacks detected at install time.
 version: 2
 updates:
-  - package-ecosystem: pip
+  - package-ecosystem: uv
     directory: "/"
     schedule:
       interval: weekly

@@ -15,7 +15,7 @@ Company knowledge lives in many documents: team pages, service catalogues, incid
 - **Multi-tenant with row level security:** every table is scoped to a workspace in the database itself; requests run as a restricted role.
 - **Hard budget caps:** kill switch, global monthly spend cap, per-workspace daily token quota (checked before every paid call), plus the OpenRouter key's own credit limit.
 - **Abuse limits:** API keys (hashed, revocable), Redis sliding-window rate limits per workspace (fail-closed on the paid query route), upload size and type checks by content, question length limit.
-- **Ops:** idempotent ingest per content hash, atomic job claim, background worker, answer and embedding caches in Redis, `/healthz` and `/readyz`, RFC 9457 errors, a small UI.
+- **Ops:** idempotent ingest per content hash, atomic job claim, a worker that also reclaims documents whose processing was interrupted, document deletion (chunks, relations and orphaned entities removed; cached answers invalidated), answer and embedding caches in Redis, `/healthz` and `/readyz`, RFC 9457 errors, a small UI.
 
 ## Architecture
 ```mermaid
@@ -50,7 +50,7 @@ uv run graphrag serve                 # http://127.0.0.1:8000 (UI) and /docs (Op
 uv run graphrag worker                # optional: retries pending documents
 
 # or with Docker
-docker compose up --build -d && docker compose run --rm api graphrag migrate
+docker compose up --build -d   # migrates, then starts the API and worker
 ```
 ```bash
 curl -H "Authorization: Bearer $KEY" -F file=@evals/corpus/teams.md http://127.0.0.1:8000/v1/documents
@@ -60,21 +60,20 @@ curl -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 ```
 Tests and evals:
 ```bash
-TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres uv run pytest   # 86 tests, fake models
+TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres uv run pytest   # 95 tests, fake models
 uv run python -m evals.run --fake    # check the harness without API calls
 uv run python -m evals.run           # real run: a few cents, capped by the budget settings
 scripts/check.sh --full              # ruff, mypy --strict, tests, bandit, pip-audit, hadolint, RLS check, gitleaks
 ```
 
 ## Quality
-- **Tests (86):** chunker properties (Hypothesis), file checks by content, extraction filtering, citation validation and context escaping, OpenRouter client (retries, `Retry-After`, 402, timeouts, bad JSON, embedding dimensions), rate limiter, **RLS isolation** (reads, writes, moves, updates, deletes, DDL across tenants), the full pipeline on real Postgres including the multi-hop case RAG misses, budget caps, caching, and the HTTP API (auth, limits, error shapes, pagination, no internal errors leaked).
+- **Tests (95):** chunker properties (Hypothesis), file checks by content, extraction filtering, citation validation and context escaping, OpenRouter client (retries, `Retry-After`, 402, timeouts, bad JSON, embedding dimensions), rate limiter, **RLS isolation** (reads, writes, moves, updates, deletes, DDL across tenants), the full pipeline on real Postgres including the multi-hop case RAG misses, budget caps, caching, and the HTTP API (auth, limits, error shapes, pagination, no internal errors leaked).
 - **Evals:** [EVALS.md](EVALS.md). **Security:** [SECURITY.md](SECURITY.md).
 
 ## Limitations
 - Extraction costs one LLM call per chunk at ingest; large corpora need batching or a cheaper extraction model.
 - Entity resolution is by normalised name; aliases and abbreviations create separate nodes.
 - The graph walk is unweighted and capped; no community summaries (global "what are the main themes?" questions aren't a strength).
-- A document whose processing crashed mid-way stays `processing` until reset by hand.
 - English full-text configuration only.
 
 ## License

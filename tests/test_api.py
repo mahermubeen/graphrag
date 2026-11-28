@@ -231,3 +231,30 @@ def test_unhandled_errors_do_not_leak(
     monkeypatch.setattr(QueryService, "ask", boom)  # simulate a bug deep inside the handler
     r = client_for(svc).post("/v1/query", headers=auth(key), json={"question": "hi"})
     assert r.status_code == 500 and "secret" not in r.text
+
+
+def test_delete_document_endpoint(setup: Setup) -> None:
+    c, (_, key_a), (_, key_b) = setup
+    doc_id = upload(c, key_a).json()["id"]
+    assert c.delete(f"/v1/documents/{doc_id}", headers=auth(key_b)).status_code == 404
+    assert c.delete(f"/v1/documents/{doc_id}", headers=auth(key_a)).status_code == 204
+    assert c.get(f"/v1/documents/{doc_id}", headers=auth(key_a)).status_code == 404
+    assert c.delete(f"/v1/documents/{doc_id}", headers=auth(key_a)).status_code == 404
+
+
+def test_deleting_a_document_invalidates_cached_answers(setup: Setup) -> None:
+    c, (_, key), _ = setup
+    doc_id = upload(c, key).json()["id"]
+    q = {"question": "Who owns Billing Service?", "mode": "rag"}
+    assert not c.post("/v1/query", headers=auth(key), json=q).json()["cached"]
+    assert c.post("/v1/query", headers=auth(key), json=q).json()["cached"]
+    c.delete(f"/v1/documents/{doc_id}", headers=auth(key))
+    after = c.post("/v1/query", headers=auth(key), json=q).json()
+    assert not after["cached"] and after["refused"]  # no stale answer from deleted content
+
+
+def test_api_timestamps_are_utc(setup: Setup) -> None:
+    c, (_, key), _ = setup
+    upload(c, key)
+    created = c.get("/v1/documents", headers=auth(key)).json()["data"][0]["created_at"]
+    assert created.endswith("+00:00")
