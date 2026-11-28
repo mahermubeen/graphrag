@@ -1,0 +1,110 @@
+# ai-repo-kit: runs the same gate as local development (scripts/check.sh --full)
+# with whichever toolchains this repo needs. Steps for absent stacks are skipped.
+name: Quality
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Real Postgres (with pgvector) and Redis so RLS, retrieval and API tests run.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 20
+      redis:
+        image: redis:8-alpine
+        ports: ["6379:6379"]
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history for the secret scan
+
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
+
+      # ---------- Node / TypeScript / React Native
+      - if: hashFiles('package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - if: hashFiles('package.json') != ''
+        name: Install JS dependencies
+        run: |
+          if [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then corepack enable && yarn install --immutable
+          elif [ -f bun.lockb ] || [ -f bun.lock ]; then npm i -g bun && bun install --frozen-lockfile
+          else npm ci; fi
+
+      # ---------- Python (uv: dependency groups + lockfile)
+      - if: hashFiles('pyproject.toml') != ''
+        uses: astral-sh/setup-uv@v6
+      - if: hashFiles('pyproject.toml') != ''
+        name: Install Python dependencies and tools
+        run: uv sync --frozen && echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      # ---------- Go
+      - if: hashFiles('go.mod') != ''
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - if: hashFiles('go.mod') != ''
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # ---------- Rust
+      - if: hashFiles('Cargo.toml') != ''
+        run: rustup component add clippy rustfmt
+      - if: hashFiles('Cargo.toml') != ''
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # ---------- Java / Kotlin
+      - if: hashFiles('pom.xml', 'build.gradle', 'build.gradle.kts') != ''
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # ---------- Docker
+      - if: hashFiles('**/Dockerfile*') != ''
+        run: |
+          sudo curl -sSfL -o /usr/local/bin/hadolint https://github.com/hadolint/hadolint/releases/latest/download/hadolint-Linux-x86_64
+          sudo chmod +x /usr/local/bin/hadolint
+
+      - name: Quality gate
+        run: bash scripts/check.sh --full
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure

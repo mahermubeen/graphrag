@@ -1,0 +1,233 @@
+"""HTTP behaviour through the real app, with fake models and fake Redis."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+
+import fakeredis
+import pytest
+import redis
+from fastapi.testclient import TestClient
+
+from graphrag.answer import QueryService
+from graphrag.api import Services, create_app
+from graphrag.auth import hash_key
+from graphrag.budget import Budget
+from graphrag.config import Settings
+from graphrag.db import system_tx
+from graphrag.ingest import Ingestor
+from graphrag.ratelimit import RateLimiter
+from tests.conftest import Pool, TwoWorkspaces
+from tests.fakes import FakeChat, FakeEmbedder
+
+DOC = b"# Teams\n\nTeam Atlas owns Billing Service.\n\n# Incidents\n\nINC-7 affected Billing Service."
+
+
+class BrokenRedis(fakeredis.FakeRedis):
+    def evalsha(self, *a: Any, **k: Any) -> Any:
+        raise redis.ConnectionError("down")
+
+    def register_script(self, script: Any) -> Any:
+        def run(keys: Any = None, args: Any = None, client: Any = None) -> Any:
+            raise redis.ConnectionError("down")
+
+        return run
+
+
+def services(
+    pool: Any,
+    *,
+    query_limit: int = 100,
+    rds: Any = None,
+    quota_budget: Decimal = Decimal("1000"),
+    max_upload: int = 10_000,
+    ai_enabled: bool = True,
+) -> Services:
+    rds = rds if rds is not None else fakeredis.FakeRedis()
+    chat, emb = FakeChat(), FakeEmbedder()
+    budget = Budget(pool, quota_budget, ai_enabled)
+    settings = Settings(max_upload_bytes=max_upload, max_question_chars=200)
+    return Services(
+        settings=settings,
+        pool=pool,
+        redis=rds,
+        ingestor=Ingestor(pool, chat, emb, budget, extract_model="x", chunk_tokens=100, chunk_overlap=10),
+        queries=QueryService(pool, chat, emb, budget, rds, answer_model="a", embedding_model="e", top_k=3),
+        budget=budget,
+        api_limiter=RateLimiter(rds, 1000, 60_000, "t:api:"),
+        query_limiter=RateLimiter(rds, query_limit, 60_000, "t:q:"),
+    )
+
+
+Setup = tuple[TestClient, tuple[UUID, str], tuple[UUID, str]]
+
+
+def client_for(svc: Services) -> TestClient:
+    return TestClient(create_app(lambda: svc), raise_server_exceptions=False)
+
+
+def auth(key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}"}
+
+
+@pytest.fixture
+def setup(pool: Pool, two_workspaces: TwoWorkspaces) -> Setup:
+    (a, key_a), (b, key_b) = two_workspaces
+    return client_for(services(pool)), (a, key_a), (b, key_b)
+
+
+def upload(c: TestClient, key: str, name: str = "teams.md", data: bytes = DOC) -> Any:
+    return c.post("/v1/documents", headers=auth(key), files={"file": (name, data, "text/markdown")})
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Authorization": "Bearer nope"},
+        {"Authorization": "Basic x"},
+        {"Authorization": "Bearer grk_" + "x" * 43},
+    ],
+)
+def test_requires_valid_api_key(setup: Setup, headers: dict[str, str]) -> None:
+    c, *_ = setup
+    r = c.get("/v1/documents", headers=headers)
+    assert r.status_code == 401
+    assert r.headers["content-type"] == "application/problem+json"
+    assert r.headers["www-authenticate"] == "Bearer"
+
+
+def test_revoked_key_rejected(setup: Setup, pool: Pool) -> None:
+    c, (_, key_a), _ = setup
+
+    with system_tx(pool) as conn:
+        conn.execute("update api_keys set revoked_at = now() where key_hash = %s", (hash_key(key_a),))
+    assert c.get("/v1/documents", headers=auth(key_a)).status_code == 401
+
+
+def test_upload_process_query_flow(setup: Setup) -> None:
+    c, (_, key), _ = setup
+    r = upload(c, key)
+    assert r.status_code == 202 and r.headers["location"].startswith("/v1/documents/")
+    doc_id = r.json()["id"]
+    # TestClient runs background tasks before returning
+    assert c.get(f"/v1/documents/{doc_id}", headers=auth(key)).json()["status"] == "ready"
+    again = upload(c, key, "copy.md")
+    assert again.status_code == 200 and again.json() == {"id": doc_id, "status": "ready", "duplicate": True}
+
+    q = c.post(
+        "/v1/query", headers=auth(key), json={"question": "Who owns Billing Service?", "mode": "graphrag"}
+    )
+    assert q.status_code == 200, q.text
+    body = q.json()
+    assert not body["refused"] and body["citations"] and body["mode"] == "graphrag"
+    assert c.get("/v1/usage", headers=auth(key)).json()["tokens_today"] > 0
+
+
+def test_other_workspace_documents_are_404(setup: Setup) -> None:
+    c, (_, key_a), (_, key_b) = setup
+    doc_id = upload(c, key_a).json()["id"]
+    r = c.get(f"/v1/documents/{doc_id}", headers=auth(key_b))
+    assert r.status_code == 404
+    assert c.get("/v1/documents", headers=auth(key_b)).json()["data"] == []
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "status"),
+    [
+        ("big.md", b"a " * 6000, 413),
+        ("x.png", b"\x89PNG....", 415),
+        ("fake.pdf", b"hello", 415),
+        ("empty.md", b"", 415),
+    ],
+)
+def test_upload_rejections(setup: Setup, name: str, data: bytes, status: int) -> None:
+    c, (_, key), _ = setup
+    r = upload(c, key, name, data)
+    assert r.status_code == status
+    assert r.json()["status"] == status
+
+
+@pytest.mark.parametrize(
+    "body", [{}, {"question": ""}, {"question": "x", "mode": "magic"}, {"question": "x" * 201}]
+)
+def test_query_validation(setup: Setup, body: dict[str, Any]) -> None:
+    c, (_, key), _ = setup
+    r = c.post("/v1/query", headers=auth(key), json=body)
+    assert r.status_code == 422 and r.headers["content-type"] == "application/problem+json"
+
+
+def test_query_rate_limited(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
+    (_, key), _ = two_workspaces
+    c = client_for(services(pool, query_limit=2))
+    codes = [c.post("/v1/query", headers=auth(key), json={"question": "hi"}).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+    r = c.post("/v1/query", headers=auth(key), json={"question": "hi"})
+    assert int(r.headers["retry-after"]) >= 1
+
+
+def test_query_fails_closed_when_redis_is_down_but_reads_still_work(
+    pool: Pool, two_workspaces: TwoWorkspaces
+) -> None:
+    (_, key), _ = two_workspaces
+    c = client_for(services(pool, rds=BrokenRedis()))
+    assert c.get("/v1/documents", headers=auth(key)).status_code == 200  # fail open
+    r = c.post("/v1/query", headers=auth(key), json={"question": "hi"})
+    assert r.status_code == 503 and r.headers["retry-after"]
+
+
+def test_kill_switch_returns_503(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
+    (_, key), _ = two_workspaces
+    c = client_for(services(pool, ai_enabled=False))
+    r = c.post("/v1/query", headers=auth(key), json={"question": "hi"})
+    assert r.status_code == 503 and "switched off" in r.json()["detail"]
+
+
+def test_quota_returns_429(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
+    (ws, key), _ = two_workspaces
+    with system_tx(pool) as conn:
+        conn.execute("update workspaces set daily_token_quota = 1 where id = %s", (ws,))
+    c = client_for(services(pool))
+    r = c.post("/v1/query", headers=auth(key), json={"question": "hi"})
+    assert r.status_code == 429 and "quota" in r.json()["detail"]
+
+
+def test_bad_cursor_is_422_not_500(setup: Setup) -> None:
+    c, (_, key), _ = setup
+    assert c.get("/v1/documents?before=yesterday", headers=auth(key)).status_code == 422
+
+
+def test_pagination(setup: Setup) -> None:
+    c, (_, key), _ = setup
+    for i in range(3):
+        upload(c, key, f"d{i}.md", DOC + f"\n\nextra {i}".encode())
+    page1 = c.get("/v1/documents?limit=2", headers=auth(key)).json()
+    assert len(page1["data"]) == 2 and page1["nextCursor"]
+    page2 = c.get(
+        "/v1/documents", params={"limit": 2, "before": page1["nextCursor"]}, headers=auth(key)
+    ).json()
+    assert len(page2["data"]) == 1 and page2["nextCursor"] is None
+
+
+def test_ui_and_health(setup: Setup) -> None:
+    c, *_ = setup
+    r = c.get("/")
+    assert r.status_code == 200 and "frame-ancestors 'none'" in r.headers["content-security-policy"]
+    assert c.get("/healthz").json() == {"status": "ok"}
+    assert c.get("/readyz").status_code == 200
+
+
+def test_unhandled_errors_do_not_leak(
+    pool: Pool, two_workspaces: TwoWorkspaces, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (_, key), _ = two_workspaces
+    svc = services(pool)
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise RuntimeError("secret internal detail")
+
+    monkeypatch.setattr(QueryService, "ask", boom)  # simulate a bug deep inside the handler
+    r = client_for(svc).post("/v1/query", headers=auth(key), json={"question": "hi"})
+    assert r.status_code == 500 and "secret" not in r.text

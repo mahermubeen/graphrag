@@ -1,0 +1,44 @@
+
+# >>> ai-repo-kit
+# secrets and env
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+credentials.json
+service-account*.json
+# local agent/editor files
+.claude/settings.local.json
+CLAUDE.local.md
+.DS_Store
+.idea/
+# reports from audits (may contain findings)
+/reports/
+# common build output and caches
+node_modules/
+/dist/
+/build/
+/coverage/
+.next/
+.expo/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+/target/
+*.log
+# <<< ai-repo-kit
+
+# eval runs with fake models are harness checks, not results
+evals/results/*-fake.json
