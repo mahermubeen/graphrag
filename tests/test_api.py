@@ -4,19 +4,20 @@ from __future__ import annotations
 
 from decimal import Decimal
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import fakeredis
 import pytest
 import redis
 from fastapi.testclient import TestClient
 
+from graphrag import keys
 from graphrag.answer import QueryService
 from graphrag.api import Services, create_app
-from graphrag.auth import hash_key
+from graphrag.auth import SCOPES, hash_key
 from graphrag.budget import Budget
 from graphrag.config import Settings
-from graphrag.db import system_tx
+from graphrag.db import PrivilegedRoleError, admin_tx
 from graphrag.ingest import Ingestor
 from graphrag.ratelimit import RateLimiter
 from tests.conftest import Pool, TwoWorkspaces
@@ -102,7 +103,7 @@ def test_requires_valid_api_key(setup: Setup, headers: dict[str, str]) -> None:
 def test_revoked_key_rejected(setup: Setup, pool: Pool) -> None:
     c, (_, key_a), _ = setup
 
-    with system_tx(pool) as conn:
+    with admin_tx(pool) as conn:
         conn.execute("update api_keys set revoked_at = now() where key_hash = %s", (hash_key(key_a),))
     assert c.get("/v1/documents", headers=auth(key_a)).status_code == 401
 
@@ -187,7 +188,7 @@ def test_kill_switch_returns_503(pool: Pool, two_workspaces: TwoWorkspaces) -> N
 
 def test_quota_returns_429(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
     (ws, key), _ = two_workspaces
-    with system_tx(pool) as conn:
+    with admin_tx(pool) as conn:
         conn.execute("update workspaces set daily_token_quota = 1 where id = %s", (ws,))
     c = client_for(services(pool))
     r = c.post("/v1/query", headers=auth(key), json={"question": "hi"})
@@ -258,3 +259,92 @@ def test_api_timestamps_are_utc(setup: Setup) -> None:
     upload(c, key)
     created = c.get("/v1/documents", headers=auth(key)).json()["data"][0]["created_at"]
     assert created.endswith("+00:00")
+
+
+def _key(pool: Pool, ws: UUID, scopes: list[str]) -> str:
+    _, raw = keys.create_key(pool, ws, caller_scopes=frozenset(SCOPES), label="t", scopes=scopes)
+    return raw
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "needs"),
+    [
+        ("get", "/v1/documents", "read"),
+        ("get", "/v1/usage", "read"),
+        ("post", "/v1/query", "query"),
+        ("post", "/v1/documents", "write"),
+        ("get", "/v1/keys", "admin"),
+    ],
+)
+def test_each_route_requires_its_scope(setup: Setup, pool: Pool, method: str, path: str, needs: str) -> None:
+    c, (ws, _), _ = setup
+    others = [s for s in SCOPES if s != needs]
+    lacking = _key(pool, ws, others)
+    kwargs: dict[str, Any] = {"headers": auth(lacking)}
+    if path == "/v1/query":
+        kwargs["json"] = {"question": "hi"}
+    if method == "post" and path == "/v1/documents":
+        kwargs["files"] = {"file": ("t.md", DOC, "text/markdown")}
+    r = getattr(c, method)(path, **kwargs)
+    assert r.status_code == 403, r.text
+    assert f'scope="{needs}"' in r.headers["www-authenticate"]
+    kwargs["headers"] = auth(_key(pool, ws, [needs]))
+    assert getattr(c, method)(path, **kwargs).status_code in (200, 201, 202)
+
+
+def test_delete_document_requires_write(setup: Setup, pool: Pool) -> None:
+    c, (ws, admin), _ = setup
+    doc_id = upload(c, admin).json()["id"]
+    reader = _key(pool, ws, ["read"])
+    assert c.delete(f"/v1/documents/{doc_id}", headers=auth(reader)).status_code == 403
+
+
+def test_key_management_over_http(setup: Setup) -> None:
+    c, (_, admin), (_, other_admin) = setup
+    r = c.post("/v1/keys", headers=auth(admin), json={"label": "ci", "scopes": ["read", "query"]})
+    assert r.status_code == 201 and r.headers["cache-control"] == "no-store"
+    created = r.json()
+    assert created["key"].startswith("grk_") and created["scopes"] == ["read", "query"]
+
+    listed = c.get("/v1/keys", headers=auth(admin)).json()["data"]
+    assert any(k["id"] == created["id"] for k in listed)
+    assert all("key" not in k and "key_hash" not in k for k in listed)
+    assert c.get("/v1/keys", headers=auth(other_admin)).json()["data"] != listed  # isolated
+
+    rot = c.post(f"/v1/keys/{created['id']}/rotate", headers=auth(admin), json={"grace_hours": 1})
+    assert rot.status_code == 201 and rot.json()["key"] != created["key"]
+    assert c.get("/v1/documents", headers=auth(created["key"])).status_code == 200  # grace period
+    assert c.get("/v1/documents", headers=auth(rot.json()["key"])).status_code == 200
+
+    assert c.delete(f"/v1/keys/{rot.json()['id']}", headers=auth(admin)).status_code == 204
+    assert c.get("/v1/documents", headers=auth(rot.json()["key"])).status_code == 401
+    assert c.delete(f"/v1/keys/{created['id']}", headers=auth(other_admin)).status_code == 404
+
+
+def test_key_creation_rules_over_http(setup: Setup, pool: Pool) -> None:
+    c, (ws, admin), _ = setup
+    limited_admin = _key(pool, ws, ["read", "admin"])
+    r = c.post("/v1/keys", headers=auth(limited_admin), json={"scopes": ["write"]})
+    assert r.status_code == 403 and "write" in r.json()["detail"]
+    assert c.post("/v1/keys", headers=auth(admin), json={"scopes": ["root"]}).status_code == 422
+    assert c.post("/v1/keys", headers=auth(admin), json={"scopes": []}).status_code == 422
+    bad_grace = c.post(f"/v1/keys/{uuid4()}/rotate", headers=auth(admin), json={"grace_hours": 999})
+    assert bad_grace.status_code == 422
+
+
+def test_cannot_revoke_the_last_admin_key(setup: Setup) -> None:
+    c, (_, admin), _ = setup
+    me = next(k for k in c.get("/v1/keys", headers=auth(admin)).json()["data"] if "admin" in k["scopes"])
+    r = c.delete(f"/v1/keys/{me['id']}", headers=auth(admin))
+    assert r.status_code == 409
+
+
+def test_eager_app_fails_at_startup_not_on_first_request() -> None:
+    def broken() -> Services:
+        raise PrivilegedRoleError("database role is superuser")
+
+    with pytest.raises(PrivilegedRoleError), TestClient(create_app(broken, eager=True)):
+        pass  # entering the client runs startup
+    lazy = create_app(broken)  # tests use the lazy form: nothing runs until a request
+    with TestClient(lazy, raise_server_exceptions=False) as c:
+        assert c.get("/healthz").status_code == 200

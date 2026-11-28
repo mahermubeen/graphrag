@@ -11,7 +11,7 @@ from uuid import UUID
 
 from psycopg_pool import ConnectionPool
 
-from graphrag.db import Conn, system_tx, tenant_tx
+from graphrag.db import Conn, runtime_tx, tenant_tx
 from graphrag.llm import Usage
 
 
@@ -31,10 +31,8 @@ class Budget:
         self.ai_enabled = ai_enabled
 
     def month_spend(self) -> Decimal:
-        with system_tx(self._pool) as conn:
-            row = conn.execute(
-                "select coalesce(sum(cost_usd), 0) as s from usage where at >= date_trunc('month', now())"
-            ).fetchone()
+        with runtime_tx(self._pool) as conn:  # all workspaces, via a SECURITY DEFINER function
+            row = conn.execute("select global_month_spend() as s").fetchone()
         return Decimal(str(row["s"])) if row else Decimal(0)
 
     def tokens_today(self, workspace_id: UUID) -> tuple[int, int]:

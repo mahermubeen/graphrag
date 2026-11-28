@@ -36,7 +36,7 @@ flowchart LR
 | Data access | Pool, `tenant_tx` (RLS), `system_tx` (owner) | `src/graphrag/db.py` |
 
 ## Data flow: a GraphRAG query
-1. `Authorization: Bearer grk_…` → SHA-256 → `api_keys` lookup (owner role, one row) → workspace ID.
+1. `Authorization: Bearer grk_…` → SHA-256 → `auth_resolve_key()` (SECURITY DEFINER, one row; revoked/expired keys don't match) → workspace ID + scopes; the route checks its scope (`query`).
 2. Rate limit `query:<workspace>` in Redis (fail-closed). Budget check (kill switch, month spend, today's tokens).
 3. Answer cache lookup: key = workspace + document-set version + mode + model + question hash.
 4. Embed the question (Redis-cached by question hash).
@@ -47,8 +47,11 @@ flowchart LR
 ## Ingest lifecycle
 `pending` → (atomic claim, `processing_started_at` set) `processing` → `ready` or `failed`. Budget stops park the document back at `pending`. The worker returns documents stuck in `processing` for more than 15 minutes to `pending`. Each chunk gets `extracted_at` once extracted, so a retry never pays twice for the same chunk. Documents being processed can't be deleted (409).
 
+## Entity resolution
+At ingest, each extracted entity resolves in order: its name or a validated model-suggested alias already names an entity → reuse it; its core name (without generic words like "team", "service") matches an entity of a compatible type → reuse it; otherwise create it. Aliases are stored in `entity_aliases` with their source (`name`, `llm`, `core`). At query time, entities whose aliases appear in the question also seed the graph walk. `graphrag merge-entities` applies the same rules to existing data. See ADR 0005.
+
 ## Data model and access control
-`workspaces` ← `api_keys`, `documents` ← `chunks` (tsvector GIN, vector HNSW) ← `chunk_entities` → `entities` ← `relations` (src, dst, type, evidence chunk), `usage`. Every table has `workspace_id` (or is `workspaces`), RLS enabled, and policy `workspace_id = app_workspace_id()` with `WITH CHECK`. Requests run as `graphrag_app` (no `BYPASSRLS`, not owner). See ADR 0002.
+`workspaces` ← `api_keys`, `documents` ← `chunks` (tsvector GIN, vector HNSW) ← `chunk_entities` → `entities` ← `relations` (src, dst, type, evidence chunk), `entity_aliases`, `usage`. Every table has `workspace_id` (or is `workspaces`), RLS enabled, and policy `workspace_id = app_workspace_id()` with `WITH CHECK`. Requests run as `graphrag_app` (no `BYPASSRLS`, not owner); in production the connection itself is a login that is only a member of `graphrag_app`, and `api_keys.key_hash` isn't readable by it. See ADRs 0002 and 0004.
 
 ## Caching
 | Cache | Key | TTL | Invalidation | If Redis is down |

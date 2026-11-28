@@ -1,15 +1,21 @@
 # Local stack: Postgres + pgvector, Redis, the API and the ingest worker.
-#   cp .env.example .env   # add your OpenRouter key
-#   docker compose up --build -d      # runs migrations first, then the API and worker
-#   docker compose run --rm api graphrag create-workspace demo
+#   cp .env.example .env                                   # add your OpenRouter key
+#   docker compose up --build -d                           # migrates, creates the restricted login, starts api + worker
+#   docker compose run --rm migrate graphrag create-workspace demo   # admin commands run in `migrate`
+#
+# Only `migrate` gets the owner credentials. `api` and `worker` connect as the
+# restricted login `graphrag_api` (member of graphrag_app only) and refuse to
+# start if that role could bypass row level security.
+x-runtime-db: &runtime-db
+  GRAPHRAG_DATABASE_URL: postgresql://graphrag_api:${GRAPHRAG_APP_DB_PASSWORD:-graphrag-api-local-only-pw}@db:5432/graphrag
+  GRAPHRAG_REDIS_URL: redis://redis:6379/0
+  GRAPHRAG_REQUIRE_RESTRICTED_ROLE: "true"
+
 x-app: &app
   build: .
   env_file:
     - path: .env
       required: false # settings fall back to defaults; queries need the OpenRouter key
-  environment:
-    GRAPHRAG_DATABASE_URL: postgresql://graphrag:graphrag@db:5432/graphrag
-    GRAPHRAG_REDIS_URL: redis://redis:6379/0
   depends_on:
     migrate: { condition: service_completed_successfully }
     redis: { condition: service_started }
@@ -33,20 +39,28 @@ services:
     image: redis:8-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
 
-  # one-shot: applies migrations (advisory-locked, idempotent) before api and worker start
+  # One-shot, as the owner: migrations (advisory-locked, idempotent), then the
+  # restricted runtime login. Also where admin CLI commands run.
   migrate:
     <<: *app
-    command: ["graphrag", "migrate"]
+    command: ["sh", "-c", "graphrag migrate && graphrag create-app-login graphrag_api"]
+    environment:
+      GRAPHRAG_DATABASE_URL: postgresql://graphrag:graphrag@db:5432/graphrag
+      GRAPHRAG_ADMIN_DATABASE_URL: postgresql://graphrag:graphrag@db:5432/graphrag
+      GRAPHRAG_APP_DB_PASSWORD: ${GRAPHRAG_APP_DB_PASSWORD:-graphrag-api-local-only-pw}
+      GRAPHRAG_REDIS_URL: redis://redis:6379/0
     depends_on:
       db: { condition: service_healthy }
     restart: "no"
 
   api:
     <<: *app
+    environment: *runtime-db
     ports: ["127.0.0.1:8000:8000"]
 
   worker:
     <<: *app
+    environment: *runtime-db
     command: ["graphrag", "worker"]
 
 volumes:

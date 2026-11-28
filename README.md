@@ -9,12 +9,13 @@ Company knowledge lives in many documents: team pages, service catalogues, incid
 
 ## Features
 - **Hybrid retrieval:** Postgres full-text (exact names and IDs) + pgvector similarity (meaning), fused with reciprocal rank fusion.
-- **Knowledge graph in Postgres:** entities and relations extracted per chunk by an LLM (strict JSON schema, validated with pydantic), merged by normalised name; bounded subgraph walk with a recursive CTE (depth ≤ 2, node cap) that adds the evidence chunks for its edges.
+- **Knowledge graph in Postgres:** entities and relations extracted per chunk by an LLM (strict JSON schema, validated with pydantic), merged across documents by name, validated aliases and a type-aware core-name rule ("Atlas" = "Team Atlas", but "Billing" team ≠ "Billing Service"); entities named in the question also seed the walk; bounded subgraph walk with a recursive CTE (depth ≤ 2, node cap) that adds the evidence chunks for its edges.
 - **Answers with checked citations:** the model sees delimited sources only; every cited ID must be one we sent; no valid citation → "I couldn't find that in your documents."
 - **RAG vs GraphRAG switch** on every query, and an **eval harness** that compares them on single-hop, multi-hop, should-refuse, prompt-injection and malformed sets, with retrieval recall, latency and cost.
-- **Multi-tenant with row level security:** every table is scoped to a workspace in the database itself; requests run as a restricted role.
+- **Multi-tenant with row level security:** every table is scoped to a workspace in the database itself. In production the app connects as a restricted login that can't bypass RLS (it refuses to start otherwise); the few cross-workspace operations are narrow `SECURITY DEFINER` functions.
 - **Hard budget caps:** kill switch, global monthly spend cap, per-workspace daily token quota (checked before every paid call), plus the OpenRouter key's own credit limit.
-- **Abuse limits:** API keys (hashed, revocable), Redis sliding-window rate limits per workspace (fail-closed on the paid query route), upload size and type checks by content, question length limit.
+- **Scoped API keys:** `read`, `write`, `query` (paid), `admin`; optional expiry; rotation with a grace period so clients switch without downtime; revocation; a key can't create a key with more scopes than it has, and the last admin key can't be revoked.
+- **Abuse limits:** API keys hashed at rest and never readable by the app role, Redis sliding-window rate limits per workspace (fail-closed on the paid query route), upload size and type checks by content, question length limit.
 - **Ops:** idempotent ingest per content hash, atomic job claim, a worker that also reclaims documents whose processing was interrupted, document deletion (chunks, relations and orphaned entities removed; cached answers invalidated), answer and embedding caches in Redis, `/healthz` and `/readyz`, RFC 9457 errors, a small UI.
 
 ## Architecture
@@ -37,15 +38,18 @@ Query path: embed question → hybrid search (top k) → *(GraphRAG)* entities i
 | RLS + `SET LOCAL ROLE` per request | A forgotten `WHERE` can't leak another tenant's documents into a prompt | [0002](docs/decisions/0002-rls-with-set-role.md) |
 | Citations validated in code | Invented sources never reach users; refusals are measurable | [0003](docs/decisions/0003-citations-checked-in-code.md) |
 | Rate limiter reuses the Lua script from [redis-rate-limiter](https://github.com/mahermubeen/redis-rate-limiter) | Atomic and correct across instances | — |
-| Entities merged by normalised name only | Simple and predictable; misses aliases ("Atlas" vs "Team Atlas") | see Limitations |
+| Restricted runtime role + `SECURITY DEFINER` functions | A code-execution bug can't switch to the owner and bypass RLS | [0004](docs/decisions/0004-restricted-runtime-role.md) |
+| Deterministic entity resolution (aliases + type-aware core names) | Merges short forms without extra model calls; never merges across incompatible types | [0005](docs/decisions/0005-entity-resolution.md) |
 
 ## Run locally
 Needs Postgres 16+ with pgvector, Redis, [uv](https://docs.astral.sh/uv/), and an OpenRouter key with a credit limit set.
 ```bash
 cp .env.example .env                  # set GRAPHRAG_OPENROUTER_API_KEY and the database URL
 uv sync
-uv run graphrag migrate
-uv run graphrag create-workspace demo # prints the API key once
+uv run graphrag migrate               # as the owner (GRAPHRAG_ADMIN_DATABASE_URL, defaults to the DB URL)
+uv run graphrag create-workspace demo # prints an admin-scoped API key once
+# production: GRAPHRAG_APP_DB_PASSWORD=... uv run graphrag create-app-login graphrag_api,
+# then point GRAPHRAG_DATABASE_URL at graphrag_api and set GRAPHRAG_REQUIRE_RESTRICTED_ROLE=true
 uv run graphrag serve                 # http://127.0.0.1:8000 (UI) and /docs (OpenAPI)
 uv run graphrag worker                # optional: retries pending documents
 
@@ -60,19 +64,19 @@ curl -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 ```
 Tests and evals:
 ```bash
-TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres uv run pytest   # 95 tests, fake models
+TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres uv run pytest   # 144 tests, fake models
 uv run python -m evals.run --fake    # check the harness without API calls
 uv run python -m evals.run           # real run: a few cents, capped by the budget settings
 scripts/check.sh --full              # ruff, mypy --strict, tests, bandit, pip-audit, hadolint, RLS check, gitleaks
 ```
 
 ## Quality
-- **Tests (95):** chunker properties (Hypothesis), file checks by content, extraction filtering, citation validation and context escaping, OpenRouter client (retries, `Retry-After`, 402, timeouts, bad JSON, embedding dimensions), rate limiter, **RLS isolation** (reads, writes, moves, updates, deletes, DDL across tenants), the full pipeline on real Postgres including the multi-hop case RAG misses, budget caps, caching, and the HTTP API (auth, limits, error shapes, pagination, no internal errors leaked).
+- **Tests (144):** chunker properties (Hypothesis), file checks by content, extraction filtering, citation validation and context escaping, OpenRouter client (retries, `Retry-After`, 402, timeouts, bad JSON, embedding dimensions), rate limiter, **RLS isolation** (reads, writes, moves, updates, deletes, DDL across tenants), the full pipeline on real Postgres including the multi-hop case RAG misses, budget caps, caching, and the HTTP API (auth, limits, error shapes, pagination, no internal errors leaked), **the restricted login role** (can't see rows after `RESET ROLE`, can't become the owner, read key hashes, run DDL or create roles), **API-key scopes, expiry, rotation and revocation**, and **entity resolution** (merges, non-merges, alias-only multi-hop).
 - **Evals:** [EVALS.md](EVALS.md). **Security:** [SECURITY.md](SECURITY.md).
 
 ## Limitations
 - Extraction costs one LLM call per chunk at ingest; large corpora need batching or a cheaper extraction model.
-- Entity resolution is by normalised name; aliases and abbreviations create separate nodes.
+- Entity resolution is rule-based: an abbreviation neither the rules nor the model recognise ("LDB" for "Ledger DB") still creates a separate node. `graphrag merge-entities` re-applies the rules to existing data.
 - The graph walk is unweighted and capped; no community summaries (global "what are the main themes?" questions aren't a strength).
 - English full-text configuration only.
 

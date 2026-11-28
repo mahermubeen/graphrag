@@ -10,7 +10,7 @@ from graphrag.answer import QueryService
 from graphrag.api import Services, create_app
 from graphrag.budget import Budget
 from graphrag.config import Settings, get_settings
-from graphrag.db import make_pool
+from graphrag.db import assert_restricted, make_pool
 from graphrag.ingest import Ingestor
 from graphrag.llm import OpenRouterClient
 from graphrag.ratelimit import RateLimiter
@@ -18,6 +18,8 @@ from graphrag.ratelimit import RateLimiter
 
 def build_services(settings: Settings) -> Services:
     pool = make_pool(settings.database_url)
+    if settings.require_restricted_role:
+        assert_restricted(pool)  # refuse to boot as a role that could bypass RLS
     client = OpenRouterClient(
         settings.openrouter_api_key.get_secret_value(),
         settings.openrouter_base_url,
@@ -61,4 +63,4 @@ def build_services(settings: Settings) -> Services:
 logging.basicConfig(
     level=logging.INFO, format='{"level":"%(levelname)s","logger":"%(name)s","msg":"%(message)s"}'
 )
-app = create_app(lambda: build_services(get_settings()))
+app = create_app(lambda: build_services(get_settings()), eager=True)

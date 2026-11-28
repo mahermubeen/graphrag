@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="GRAPHRAG_", extra="ignore")
 
     database_url: str = "postgresql://postgres@127.0.0.1:5432/graphrag"
+    # Owner/admin connection for migrations and admin CLI commands; defaults to
+    # database_url for local development.
+    admin_database_url: str = ""
+    # Production: refuse to start unless database_url's role can't bypass RLS.
+    require_restricted_role: bool = False
     redis_url: str = "redis://127.0.0.1:6379/0"
 
     # OpenRouter. The key lives only on the server; clients talk to this API.
@@ -48,6 +53,10 @@ class Settings(BaseSettings):
         if v >= data.get("chunk_tokens", 350):
             raise ValueError("chunk_overlap must be smaller than chunk_tokens")
         return v
+
+    @property
+    def admin_url(self) -> str:
+        return self.admin_database_url or self.database_url
 
 
 @lru_cache(maxsize=1)

@@ -37,17 +37,17 @@ class FakeEmbedder:
 
 # "X owns Y", "X affected Y" ... between capitalised names or IDs
 REL = re.compile(
-    r"((?:[A-Z][\w\-]*)(?: [A-Z][\w\-]*)*) (owns|affected|leads|depends on|runs on|replaces) "
+    r"((?:[A-Z][\w\-]*)(?: [A-Z][\w\-]*)*) (owns|affected|leads|depends on|runs on|runs|replaces) "
     r"((?:[A-Z][\w\-]*)(?: [A-Z][\w\-]*)*)"
 )
 
 
 def rule_extractor(passage: str) -> dict[str, Any]:
-    entities: dict[str, dict[str, str]] = {}
+    entities: dict[str, dict[str, Any]] = {}
     relations = []
     for src, rel, dst in REL.findall(passage):
         for name in (src, dst):
-            entities.setdefault(name, {"name": name, "type": "thing", "description": ""})
+            entities.setdefault(name, {"name": name, "type": "thing", "description": "", "aliases": []})
         relations.append({"source": src, "type": rel, "target": dst})
     return {"entities": list(entities.values()), "relations": relations}
 

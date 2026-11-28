@@ -17,11 +17,12 @@ from psycopg_pool import ConnectionPool
 
 from graphrag.budget import Budget, BudgetExceeded
 from graphrag.chunking import chunk_text
-from graphrag.db import Conn, system_tx, tenant_tx
+from graphrag.db import Conn, runtime_tx, tenant_tx
 from graphrag.documents import ParsedFile
 from graphrag.extraction import Extraction, extract
 from graphrag.llm import ChatModel, Embedder, LLMError
 from graphrag.normalize import norm_name
+from graphrag.resolve import resolve_entity
 
 log = logging.getLogger(__name__)
 
@@ -191,41 +192,27 @@ class Ingestor:
     def _store_graph(conn: Conn, chunk_id: int, result: Extraction) -> None:
         ids: dict[str, int] = {}
         for e in result.entities:
-            key = norm_name(e.name)
-            row = conn.execute(
-                "insert into entities (workspace_id, name, norm_name, type, description)"
-                " values (app_workspace_id(), %s, %s, %s, %s)"
-                " on conflict (workspace_id, norm_name) do update"
-                "   set description = case when entities.description = '' then excluded.description"
-                "                          else entities.description end"
-                " returning id",
-                (e.name, key, e.type, e.description),
-            ).fetchone()
-            if row is None:
-                raise RuntimeError("entity upsert returned no row")
-            ids[key] = int(str(row["id"]))
+            entity_id = resolve_entity(conn, e)
+            ids[norm_name(e.name)] = entity_id
             conn.execute(
                 "insert into chunk_entities (chunk_id, entity_id, workspace_id)"
                 " values (%s, %s, app_workspace_id()) on conflict do nothing",
-                (chunk_id, ids[key]),
+                (chunk_id, entity_id),
             )
         for rel in result.relations:
+            src, dst = ids[norm_name(rel.source)], ids[norm_name(rel.target)]
+            if src == dst:
+                continue  # two names in the passage resolved to the same entity
             conn.execute(
                 "insert into relations (workspace_id, src_id, dst_id, type, chunk_id)"
                 " values (app_workspace_id(), %s, %s, %s, %s) on conflict do nothing",
-                (ids[norm_name(rel.source)], ids[norm_name(rel.target)], rel.type, chunk_id),
+                (src, dst, rel.type, chunk_id),
             )
 
 
 def reclaim_stale(pool: ConnectionPool[Conn], older_than_minutes: int = 15) -> int:
     """Put documents whose processing crashed back to pending, across all
-    workspaces (owner role on purpose; processing itself then runs under RLS)."""
-    with system_tx(pool) as conn:
-        cur = conn.execute(
-            "update documents set status = 'pending', processing_started_at = null,"
-            " error = 'processing was interrupted; retrying'"
-            " where status = 'processing'"
-            " and processing_started_at < now() - make_interval(mins => %s)",
-            (older_than_minutes,),
-        )
-    return cur.rowcount
+    workspaces, via the reclaim_stale_documents SECURITY DEFINER function."""
+    with runtime_tx(pool) as conn:
+        row = conn.execute("select reclaim_stale_documents(%s) as n", (older_than_minutes,)).fetchone()
+    return int(str(row["n"])) if row else 0

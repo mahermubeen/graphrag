@@ -90,14 +90,24 @@ def hybrid_search(conn: Conn, question: str, embedding: list[float], k: int) -> 
 
 
 def expand_graph(
-    conn: Conn, seed_chunk_ids: list[int], depth: int, max_nodes: int, max_extra_chunks: int
+    conn: Conn,
+    seed_chunk_ids: list[int],
+    depth: int,
+    max_nodes: int,
+    max_extra_chunks: int,
+    *,
+    question_terms: list[str] | None = None,
 ) -> tuple[Subgraph, list[Passage]]:
-    if not seed_chunk_ids:
+    """Walk from the entities in the seed chunks, plus entities the question
+    names directly (any alias matching a 1-4 word n-gram of the question)."""
+    if not seed_chunk_ids and not question_terms:
         return Subgraph(), []
     node_rows = conn.execute(
         """
         with recursive walk(entity_id, depth) as (
           select ce.entity_id, 0 from chunk_entities ce where ce.chunk_id = any(%(seeds)s)
+          union
+          select a.entity_id, 0 from entity_aliases a where a.alias_norm = any(%(terms)s)
           union
           select case when r.src_id = w.entity_id then r.dst_id else r.src_id end, w.depth + 1
           from walk w
@@ -110,7 +120,7 @@ def expand_graph(
         order by depth, e.id
         limit %(max)s
         """,
-        {"seeds": seed_chunk_ids, "depth": depth, "max": max_nodes},
+        {"seeds": seed_chunk_ids, "terms": question_terms or [], "depth": depth, "max": max_nodes},
     ).fetchall()
     if not node_rows:
         return Subgraph(), []

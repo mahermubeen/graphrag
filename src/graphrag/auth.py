@@ -1,16 +1,32 @@
-"""API keys: random, shown once, stored as SHA-256, revocable."""
+"""API keys: random, shown once, stored as SHA-256, scoped, expiring, revocable.
+
+Scopes: read (list documents, usage), write (upload, delete), query (the paid
+route), admin (manage keys)."""
 
 from __future__ import annotations
 
 import hashlib
 import secrets
+from dataclasses import dataclass
 from uuid import UUID
 
 from psycopg_pool import ConnectionPool
 
-from graphrag.db import Conn, system_tx
+from graphrag.db import Conn, admin_tx, runtime_tx
 
 PREFIX = "grk_"
+SCOPES: tuple[str, ...] = ("read", "write", "query", "admin")
+DISPLAY_PREFIX_LEN = 12
+
+
+@dataclass(frozen=True)
+class Principal:
+    workspace_id: UUID
+    key_id: UUID
+    scopes: frozenset[str]
+
+    def has(self, scope: str) -> bool:
+        return scope in self.scopes
 
 
 def new_key() -> str:
@@ -21,26 +37,36 @@ def hash_key(key: str) -> bytes:
     return hashlib.sha256(key.encode()).digest()
 
 
-def resolve(pool: ConnectionPool[Conn], key: str) -> UUID | None:
-    """Workspace for a key, or None. Runs as the owner because the tenant isn't
-    known yet; it reads exactly one row by hash and nothing else."""
+def display_prefix(key: str) -> str:
+    return key[:DISPLAY_PREFIX_LEN]
+
+
+def resolve(pool: ConnectionPool[Conn], key: str) -> Principal | None:
+    """The principal for a key, or None for unknown, revoked or expired keys.
+    Runs as graphrag_app through auth_resolve_key (SECURITY DEFINER), which
+    reads exactly one row by hash."""
     if not key.startswith(PREFIX) or len(key) > 100:
         return None
-    with system_tx(pool) as conn:
+    with runtime_tx(pool) as conn:
         row = conn.execute(
-            "update api_keys set last_used_at = now()"
-            " where key_hash = %s and revoked_at is null returning workspace_id",
-            (hash_key(key),),
+            "select workspace_id, key_id, scopes from auth_resolve_key(%s)", (hash_key(key),)
         ).fetchone()
-    return UUID(str(row["workspace_id"])) if row else None
+    if row is None:
+        return None
+    scopes = row["scopes"]
+    return Principal(
+        UUID(str(row["workspace_id"])),
+        UUID(str(row["key_id"])),
+        frozenset(str(s) for s in scopes) if isinstance(scopes, list) else frozenset(),
+    )
 
 
 def create_workspace(
     pool: ConnectionPool[Conn], name: str, daily_token_quota: int = 200_000
 ) -> tuple[UUID, str]:
-    """Admin operation: new workspace + its first API key (returned once)."""
+    """Admin operation (admin URL): new workspace + an admin key (returned once)."""
     key = new_key()
-    with system_tx(pool) as conn:
+    with admin_tx(pool) as conn:
         row = conn.execute(
             "insert into workspaces (name, daily_token_quota) values (%s, %s) returning id",
             (name, daily_token_quota),
@@ -49,7 +75,8 @@ def create_workspace(
             raise RuntimeError("workspace insert returned no row")
         ws = UUID(str(row["id"]))
         conn.execute(
-            "insert into api_keys (workspace_id, key_hash, label) values (%s, %s, 'default')",
-            (ws, hash_key(key)),
+            "insert into api_keys (workspace_id, key_hash, label, prefix, scopes)"
+            " values (%s, %s, 'default', %s, %s)",
+            (ws, hash_key(key), display_prefix(key), list(SCOPES)),
         )
     return ws, key

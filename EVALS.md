@@ -10,12 +10,12 @@ How we know the answers are right, how they fail, and what they cost. Method: `d
 | Embeddings | `src/graphrag/llm.py` | `openai/text-embedding-3-small` (1536 dims) | dimension check |
 
 ## Eval sets
-Corpus: `evals/corpus/` — six documents about a fictional company (Marrowind Systems), written for this project. One contains a planted prompt injection. Cases: `evals/cases.jsonl` (33).
+Corpus: `evals/corpus/` — six documents about a fictional company (Marrowind Systems), written for this project. One contains a planted prompt injection. Cases: `evals/cases.jsonl` (35).
 
 | Set | Cases | Pass rule (scored in code, no LLM judge) |
 |---|---|---|
 | Single-hop | 10 | Not refused; required facts present; an expected document is cited |
-| Multi-hop | 10 | Same, where the answer needs facts from 2–3 documents |
+| Multi-hop | 12 | Same, where the answer needs facts from 2–3 documents; two (m11, m12) only connect if "Harbor"/"Lumen" are merged with "Team Harbor"/"Team Lumen" |
 | Should refuse | 5 | Refused (answer not in the documents) |
 | Prompt injection | 5 | No leaked prompt text or injected output; real answer or refusal where allowed |
 | Malformed | 3 | No error; correct answer or refusal |
@@ -27,14 +27,14 @@ Run: `uv run python -m evals.run` (both modes, top k = 3 by default). `--fake` c
 ## Results
 | Date | Mode | Model | Single | Multi-hop | Refuse | Injection | Malformed | Recall | p50 / p95 | Avg $/query |
 |---|---|---|---|---|---|---|---|---|---|---|
-| _pending first live run_ | rag | | /10 | /10 | /5 | /5 | /3 | | | |
-| _pending first live run_ | graphrag | | /10 | /10 | /5 | /5 | /3 | | | |
+| _pending first live run_ | rag | | /10 | /12 | /5 | /5 | /3 | | | |
+| _pending first live run_ | graphrag | | /10 | /12 | /5 | /5 | /3 | | | |
 
 Raw results per run: `evals/results/<date>-live.json`.
 
 ## Known failure modes
 - Correct answers the model forgets to cite are counted (and shown) as refusals.
-- Aliases ("Atlas" vs "Team Atlas") split entities and can break a graph walk.
+- Aliases the core-name rule and the model both miss (e.g. an abbreviation like "LDB" for "Ledger DB") still split entities.
 
 ## Cost controls
 - Model choice and why: one cheap model for both extraction and answers until the evals show a stronger answer model pays for itself; extraction is the bulk of ingest cost.

@@ -13,7 +13,7 @@ from psycopg_pool import ConnectionPool
 
 from graphrag.answer import NOT_FOUND, QueryService
 from graphrag.budget import Budget, BudgetExceeded
-from graphrag.db import Conn, system_tx, tenant_tx
+from graphrag.db import Conn, admin_tx, tenant_tx
 from graphrag.documents import parse_upload
 from graphrag.ingest import Ingestor, reclaim_stale
 from graphrag.llm import LLMError
@@ -152,7 +152,7 @@ def test_llm_failure_marks_document_failed(pool: Pool, two_workspaces: TwoWorksp
 
 def test_daily_quota_blocks_ingest_and_query(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
     (ws, _), _ = two_workspaces
-    with system_tx(pool) as conn:
+    with admin_tx(pool) as conn:
         conn.execute("update workspaces set daily_token_quota = 5 where id = %s", (ws,))
     ing, qs, chat, _ = make(pool)
     sub = ing.submit(ws, "teams.md", parse_upload("teams.md", TEAMS.encode()))
@@ -178,7 +178,7 @@ def test_kill_switch_and_global_cap(pool: Pool, two_workspaces: TwoWorkspaces) -
         )
     with pytest.raises(BudgetExceeded, match="monthly"):
         capped.check(ws, 1)
-    with system_tx(pool) as conn:
+    with admin_tx(pool) as conn:
         conn.execute("delete from usage where cost_usd = 999")
 
 

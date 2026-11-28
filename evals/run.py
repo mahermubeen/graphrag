@@ -28,7 +28,7 @@ from graphrag import auth
 from graphrag.answer import Mode, QueryResult, QueryService
 from graphrag.budget import Budget
 from graphrag.config import get_settings
-from graphrag.db import make_pool, system_tx
+from graphrag.db import admin_tx, make_pool
 from graphrag.documents import parse_upload, safe_title
 from graphrag.ingest import Ingestor
 from graphrag.llm import ChatModel, Embedder, LLMError, OpenRouterClient
@@ -254,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _workspace_cost(pool: Any, ws: Any) -> Decimal:
-    with system_tx(pool) as conn:
+    with admin_tx(pool) as conn:
         row = conn.execute(
             "select coalesce(sum(cost_usd), 0)::text as c from usage where workspace_id = %s", (ws,)
         ).fetchone()

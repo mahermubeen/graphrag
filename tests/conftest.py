@@ -12,7 +12,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg_pool import ConnectionPool
 
 from graphrag import auth
-from graphrag.db import Conn, make_pool
+from graphrag.db import Conn, create_app_login, make_pool
 from graphrag.migrate import migrate
 
 ADMIN_URL = os.environ.get("TEST_DATABASE_URL", "")
@@ -57,3 +57,25 @@ def two_workspaces(pool: ConnectionPool[Conn]) -> TwoWorkspaces:
     a = auth.create_workspace(pool, f"A-{secrets.token_hex(3)}")
     b = auth.create_workspace(pool, f"B-{secrets.token_hex(3)}")
     return a, b
+
+
+@pytest.fixture(scope="session")
+def login_url(database_url: str) -> Iterator[str]:
+    """A restricted login role (member of graphrag_app only), as created by
+    `graphrag create-app-login`, and a URL that connects as it."""
+    name = f"graphrag_test_login_{secrets.token_hex(3)}"
+    password = secrets.token_urlsafe(24)
+    create_app_login(database_url, name, password)
+    params = {k: str(v) for k, v in conninfo_to_dict(database_url).items() if v is not None}
+    params.update(user=name, password=password)
+    yield make_conninfo("", **params)
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("drop owned by {}").format(sql.Identifier(name)))
+        conn.execute(sql.SQL("drop role {}").format(sql.Identifier(name)))
+
+
+@pytest.fixture(scope="session")
+def login_pool(login_url: str) -> Iterator[ConnectionPool[Conn]]:
+    p = make_pool(login_url, min_size=1, max_size=4)
+    yield p
+    p.close()

@@ -5,7 +5,8 @@ is rate limited per workspace, and runs its queries under row level security."""
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from importlib import resources
@@ -20,8 +21,9 @@ from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from graphrag import auth
+from graphrag import auth, keys
 from graphrag.answer import QueryService
+from graphrag.auth import Principal
 from graphrag.budget import Budget, BudgetExceeded
 from graphrag.config import Settings
 from graphrag.db import Conn, tenant_tx
@@ -116,17 +118,41 @@ def enforce_limit(limiter: RateLimiter | None, key: str, *, fail_open: bool) -> 
         )
 
 
-def current_workspace(request: Request, s: Svc) -> UUID:
+def current_key(request: Request, s: Svc) -> Principal:
     header = request.headers.get("authorization", "")
     key = header[7:].strip() if header.lower().startswith("bearer ") else ""
-    ws = auth.resolve(s.pool, key) if key else None
-    if ws is None:
-        raise Problem(401, "Unauthorized", "missing or invalid API key", {"WWW-Authenticate": "Bearer"})
-    enforce_limit(s.api_limiter, f"api:{ws}", fail_open=True)
-    return ws
+    principal = auth.resolve(s.pool, key) if key else None
+    if principal is None:
+        raise Problem(
+            401,
+            "Unauthorized",
+            "missing, invalid, revoked or expired API key",
+            {"WWW-Authenticate": "Bearer"},
+        )
+    enforce_limit(s.api_limiter, f"api:{principal.workspace_id}", fail_open=True)
+    return principal
 
 
-Workspace = Annotated[UUID, Depends(current_workspace)]
+def require(scope: str) -> Callable[[Principal], Principal]:
+    """Dependency: the caller's key must carry `scope`."""
+
+    def dependency(principal: Annotated[Principal, Depends(current_key)]) -> Principal:
+        if not principal.has(scope):
+            raise Problem(
+                403,
+                "Forbidden",
+                f"this API key lacks the '{scope}' scope",
+                {"WWW-Authenticate": f'Bearer error="insufficient_scope", scope="{scope}"'},
+            )
+        return principal
+
+    return dependency
+
+
+ReadKey = Annotated[Principal, Depends(require("read"))]
+WriteKey = Annotated[Principal, Depends(require("write"))]
+QueryKey = Annotated[Principal, Depends(require("query"))]
+AdminKey = Annotated[Principal, Depends(require("admin"))]
 router = APIRouter()
 
 
@@ -162,10 +188,11 @@ def index() -> HTMLResponse:
 async def upload_document(
     background: BackgroundTasks,
     s: Svc,
-    ws: Workspace,
+    key: WriteKey,
     file: Annotated[UploadFile, File()],
     title: Annotated[str | None, Form(max_length=300)] = None,
 ) -> JSONResponse:
+    ws = key.workspace_id
     data = await file.read(s.settings.max_upload_bytes + 1)
     if len(data) > s.settings.max_upload_bytes:
         raise Problem(413, "File too large", f"the limit is {s.settings.max_upload_bytes} bytes")
@@ -186,10 +213,11 @@ async def upload_document(
 @router.get("/v1/documents")
 def list_documents(
     s: Svc,
-    ws: Workspace,
+    key: ReadKey,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     before: Annotated[datetime | None, Query()] = None,
 ) -> dict[str, Any]:
+    ws = key.workspace_id
     with tenant_tx(s.pool, ws) as conn:
         rows = conn.execute(
             "select id, title, mime, status, error, created_at from documents"
@@ -202,7 +230,8 @@ def list_documents(
 
 
 @router.get("/v1/documents/{document_id}")
-def get_document(document_id: UUID, s: Svc, ws: Workspace) -> dict[str, Any]:
+def get_document(document_id: UUID, s: Svc, key: ReadKey) -> dict[str, Any]:
+    ws = key.workspace_id
     with tenant_tx(s.pool, ws) as conn:
         row = conn.execute(
             "select d.id, d.title, d.mime, d.status, d.error, d.created_at,"
@@ -216,7 +245,8 @@ def get_document(document_id: UUID, s: Svc, ws: Workspace) -> dict[str, Any]:
 
 
 @router.delete("/v1/documents/{document_id}", status_code=204)
-def delete_document(document_id: UUID, s: Svc, ws: Workspace) -> Response:
+def delete_document(document_id: UUID, s: Svc, key: WriteKey) -> Response:
+    ws = key.workspace_id
     outcome = s.ingestor.delete(ws, document_id)
     if outcome == "not_found":
         raise Problem(404, "Not found", "no such document")
@@ -228,7 +258,8 @@ def delete_document(document_id: UUID, s: Svc, ws: Workspace) -> Response:
 
 
 @router.post("/v1/query")
-def query(body: QueryIn, s: Svc, ws: Workspace) -> dict[str, Any]:
+def query(body: QueryIn, s: Svc, key: QueryKey) -> dict[str, Any]:
+    ws = key.workspace_id
     limit = s.settings.max_question_chars
     if len(body.question) > limit:
         raise Problem(422, "Invalid request", f"questions are limited to {limit} characters")
@@ -247,7 +278,8 @@ def query(body: QueryIn, s: Svc, ws: Workspace) -> dict[str, Any]:
 
 
 @router.get("/v1/usage")
-def usage(s: Svc, ws: Workspace) -> dict[str, Any]:
+def usage(s: Svc, key: ReadKey) -> dict[str, Any]:
+    ws = key.workspace_id
     used, quota = s.budget.tokens_today(ws)
     with tenant_tx(s.pool, ws) as conn:
         row = conn.execute(
@@ -261,11 +293,84 @@ def usage(s: Svc, ws: Workspace) -> dict[str, Any]:
     }
 
 
+class KeyIn(BaseModel):
+    label: str = Field(default="", max_length=100)
+    scopes: list[str] = Field(min_length=1, max_length=4)
+    expires_in_days: int | None = Field(default=None, ge=1, le=keys.MAX_EXPIRY_DAYS)
+
+
+class RotateIn(BaseModel):
+    grace_hours: int = Field(default=24, ge=0, le=keys.MAX_GRACE_HOURS)
+
+
+def _key_json(info: keys.KeyInfo) -> dict[str, Any]:
+    return {
+        "id": str(info.id),
+        "label": info.label,
+        "prefix": info.prefix,
+        "scopes": info.scopes,
+        "created_at": _iso(info.created_at) if info.created_at else None,
+        "last_used_at": _iso(info.last_used_at) if info.last_used_at else None,
+        "expires_at": _iso(info.expires_at) if info.expires_at else None,
+        "revoked_at": _iso(info.revoked_at) if info.revoked_at else None,
+    }
+
+
+@router.get("/v1/keys")
+def list_api_keys(s: Svc, key: AdminKey) -> dict[str, Any]:
+    return {"data": [_key_json(k) for k in keys.list_keys(s.pool, key.workspace_id)]}
+
+
+@router.post("/v1/keys", status_code=201)
+def create_api_key(body: KeyIn, s: Svc, key: AdminKey) -> JSONResponse:
+    try:
+        info, raw = keys.create_key(
+            s.pool,
+            key.workspace_id,
+            caller_scopes=key.scopes,
+            label=body.label,
+            scopes=body.scopes,
+            expires_in_days=body.expires_in_days,
+        )
+    except keys.ScopeEscalationError as e:
+        raise Problem(403, "Forbidden", str(e)) from e
+    except keys.KeyPolicyError as e:
+        raise Problem(422, "Invalid request", str(e)) from e
+    return JSONResponse(
+        {**_key_json(info), "key": raw}, status_code=201, headers={"Cache-Control": "no-store"}
+    )
+
+
+@router.post("/v1/keys/{key_id}/rotate", status_code=201)
+def rotate_api_key(key_id: UUID, body: RotateIn, s: Svc, key: AdminKey) -> JSONResponse:
+    result = keys.rotate_key(s.pool, key.workspace_id, key_id, body.grace_hours)
+    if result is None:
+        raise Problem(404, "Not found", "no active key with that ID")
+    info, raw = result
+    return JSONResponse(
+        {**_key_json(info), "key": raw, "old_key_expires_in_hours": body.grace_hours},
+        status_code=201,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.delete("/v1/keys/{key_id}", status_code=204)
+def revoke_api_key(key_id: UUID, s: Svc, key: AdminKey) -> Response:
+    outcome = keys.revoke_key(s.pool, key.workspace_id, key_id)
+    if outcome == "not_found":
+        raise Problem(404, "Not found", "no active key with that ID")
+    if outcome == "last_admin":
+        raise Problem(
+            409, "Conflict", "this is the workspace's last admin key; create another admin key first"
+        )
+    return Response(status_code=204)
+
+
 # ------------------------------------------------------------------------ app
-def create_app(services_factory: Callable[[], Services]) -> FastAPI:
-    """`services_factory` runs once, on first use, so importing the app
-    doesn't need a database."""
-    app = FastAPI(title="graphrag", version="0.1.0", docs_url="/docs", redoc_url=None)
+def create_app(services_factory: Callable[[], Services], *, eager: bool = False) -> FastAPI:
+    """`services_factory` runs once. With eager=False (tests) that happens on
+    first use; with eager=True (the real app) at startup, so bad configuration,
+    an unreachable database or a privileged DB role stop the process right away."""
     cache: dict[str, Services] = {}
 
     def services() -> Services:
@@ -273,6 +378,13 @@ def create_app(services_factory: Callable[[], Services]) -> FastAPI:
             cache["s"] = services_factory()
         return cache["s"]
 
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if eager:
+            services()
+        yield
+
+    app = FastAPI(title="graphrag", version="0.1.0", docs_url="/docs", redoc_url=None, lifespan=lifespan)
     app.state.services = services
     app.include_router(router)
     _install_error_handlers(app)

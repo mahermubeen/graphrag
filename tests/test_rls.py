@@ -12,7 +12,17 @@ from psycopg_pool import ConnectionPool
 from graphrag.db import Conn, tenant_tx
 from tests.conftest import TwoWorkspaces, one
 
-TABLES = ["workspaces", "api_keys", "documents", "chunks", "entities", "relations", "chunk_entities", "usage"]
+TABLES = [
+    "workspaces",
+    "api_keys",
+    "documents",
+    "chunks",
+    "entities",
+    "relations",
+    "chunk_entities",
+    "usage",
+    "entity_aliases",
+]
 
 
 def _seed(pool: ConnectionPool[Conn], ws: UUID, tag: str) -> UUID:
@@ -52,6 +62,11 @@ def _seed(pool: ConnectionPool[Conn], ws: UUID, tag: str) -> UUID:
         )
         conn.execute(
             "insert into usage (workspace_id, kind, model) values (app_workspace_id(), 'embed', 'm')"
+        )
+        conn.execute(
+            "insert into entity_aliases (workspace_id, alias_norm, entity_id, source)"
+            " values (app_workspace_id(), %s, %s, 'name')",
+            (f"alias {tag}", e1["id"]),
         )
     return doc
 

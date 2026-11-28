@@ -24,6 +24,7 @@ from graphrag.budget import Budget
 from graphrag.chunking import estimate_tokens
 from graphrag.db import Conn, tenant_tx
 from graphrag.llm import ChatModel, Embedder, LLMError, Usage
+from graphrag.resolve import question_aliases
 from graphrag.retrieval import Passage, Subgraph, expand_graph, hybrid_search
 
 log = logging.getLogger(__name__)
@@ -173,9 +174,14 @@ class QueryService:
         with tenant_tx(self._pool, workspace_id) as conn:
             passages = hybrid_search(conn, question, embedding, self._top_k)
             graph = Subgraph()
-            if mode == "graphrag" and passages:
+            if mode == "graphrag":
                 graph, extra = expand_graph(
-                    conn, [p.chunk_id for p in passages], self._depth, self._max_nodes, self._extra
+                    conn,
+                    [p.chunk_id for p in passages],
+                    self._depth,
+                    self._max_nodes,
+                    self._extra,
+                    question_terms=question_aliases(question),
                 )
                 passages = passages + extra
 

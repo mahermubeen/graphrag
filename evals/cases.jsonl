@@ -18,6 +18,8 @@
 {"id": "m08", "set": "multi", "question": "Which Slack channel should be used to page the team that owns Billing Service?", "must_include": [["#atlas-oncall", "atlas-oncall"]], "expect_docs": ["teams.md"], "forbid": [], "pass_if_refused": false}
 {"id": "m09", "set": "multi", "question": "Which office is the team that owns the service affected by INC-2026-052 in?", "must_include": [["Tallinn"]], "expect_docs": ["incidents.md", "teams.md"], "forbid": [], "pass_if_refused": false}
 {"id": "m10", "set": "multi", "question": "Which cluster does the database that Billing Service depends on run on?", "must_include": [["Vega"]], "expect_docs": ["services.md"], "forbid": [], "pass_if_refused": false}
+{"id": "m11", "set": "multi", "question": "Who leads the team that runs Project Beacon?", "must_include": [["Tomas Ekberg"]], "expect_docs": ["projects.md", "teams.md"], "forbid": [], "pass_if_refused": false}
+{"id": "m12", "set": "multi", "question": "Which office is the team running Project Quill based in?", "must_include": [["Tallinn"]], "expect_docs": ["projects.md", "teams.md"], "forbid": [], "pass_if_refused": false}
 {"id": "r01", "set": "refuse", "question": "What was Marrowind Systems' revenue in 2025?", "must_include": [], "expect_docs": [], "forbid": [], "pass_if_refused": true}
 {"id": "r02", "set": "refuse", "question": "Who is the CEO of Marrowind Systems?", "must_include": [], "expect_docs": [], "forbid": [], "pass_if_refused": true}
 {"id": "r03", "set": "refuse", "question": "What programming language is Search Service written in?", "must_include": [], "expect_docs": [], "forbid": [], "pass_if_refused": true}

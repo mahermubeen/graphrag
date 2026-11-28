@@ -9,7 +9,10 @@ Please report privately via GitHub → Security → "Report a vulnerability". Do
 | Risk | How it's handled |
 |---|---|
 | Secrets | OpenRouter key and DB URL from the environment (`.env.example`); `.env*` gitignored; gitleaks in pre-commit and CI. The key never reaches the browser: the UI only calls this API. |
-| Authentication | API keys `grk_` + 32 random bytes, shown once, stored as SHA-256, revocable (`revoked_at`), `last_used_at` tracked (`auth.py`). |
+| Authentication | API keys `grk_` + 32 random bytes, shown once (`Cache-Control: no-store`), stored as SHA-256 that the app role can't read (column grants), optional expiry, `last_used_at` tracked (`auth.py`, `keys.py`). |
+| Authorisation (least privilege) | Key scopes `read`, `write`, `query`, `admin`, checked per route (403 + `insufficient_scope`); a key can't mint a key with scopes it lacks; the last admin key can't be revoked (`tests/test_keys.py`, `test_each_route_requires_its_scope`). |
+| Key compromise | Revoke immediately (`DELETE /v1/keys/{id}`) or rotate with a grace period (`POST /v1/keys/{id}/rotate`); expired and revoked keys fail auth. |
+| Database role privileges | Production connects as a login role that is only a member of `graphrag_app` (`graphrag create-app-login`); the app refuses to start as a superuser, `BYPASSRLS` role or table owner (`db.assert_restricted`). Cross-workspace needs (key lookup, global spend, worker scan, stale reclaim) are four `SECURITY DEFINER` functions with fixed `search_path`, not callable by `PUBLIC` (`tests/test_restricted_role.py`). Admin credentials only exist in the migrate step. |
 | Tenant isolation (IDOR) | Row level security on every table, requests run as `graphrag_app` with the workspace set per transaction (`db.tenant_tx`, migration 0001). Other workspaces' IDs return 404. Tests: `tests/test_rls.py`, `test_other_workspace_documents_are_404`. |
 | SQL injection | Parameterised queries only; table names in tests via `psycopg.sql.Identifier`; filters/sorts aren't user-controlled. |
 | Prompt injection via documents | Documents are delimited `<passage>` / `<source>` blocks, the prompts say they're data, closing tags inside text are neutralised, there are no tools or side effects, and output is schema-validated. Eval set `injection` includes a planted instruction in `evals/corpus/vendor-notes.md`. |
@@ -28,5 +31,5 @@ Please report privately via GitHub → Security → "Report a vulnerability". Do
 - Pending: live prompt-injection results with real models (eval set `injection`).
 
 ## Known gaps
-- The app switches role with `SET LOCAL ROLE`; a code-execution bug in the app could `RESET ROLE`. Production should connect with a separate login role that has no table ownership.
-- No per-key scopes (every key is full access to its workspace) and no key rotation endpoint yet.
+- Local development still connects as the owner by default (one URL); only deployments with `GRAPHRAG_REQUIRE_RESTRICTED_ROLE=true` get the guarantee above. The Docker setup does.
+- Keys are bearer tokens: anyone holding one has its scopes until it expires or is revoked. There's no per-key IP allow-list.

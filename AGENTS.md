@@ -7,7 +7,7 @@
 - **Layout:** `src/graphrag/` (`api.py` routes, `ingest.py`, `retrieval.py`, `answer.py`, `extraction.py`, `llm.py` OpenRouter client, `budget.py`, `ratelimit.py`, `db.py`); `src/graphrag/migrations/` (plain SQL, shipped in the package); `tests/` (`fakes.py` for models); `evals/` (corpus, cases, harness, results); `docs/decisions/`.
 - **Never touch:** applied files in `src/graphrag/migrations/` (add a new one), `uv.lock` by hand.
 - **Project-specific rules:**
-  - Request-scoped queries go through `db.tenant_tx` (runs as `graphrag_app`, RLS on). `db.system_tx` bypasses RLS and is only for API-key lookup, global spend totals, the worker's workspace scan and stale-job reclaim (`ingest.reclaim_stale`), and admin CLI. Adding a new `system_tx` use needs a reason in the PR.
+  - Request-scoped queries go through `db.tenant_tx` (runs as `graphrag_app`, RLS on). Runtime code never needs owner rights: the only cross-workspace operations are the `SECURITY DEFINER` functions in migration 0003, called through `db.runtime_tx`. `db.admin_tx` (owner) is only for admin CLI commands, the eval harness and tests. A new definer function needs a test in `tests/test_restricted_role.py` and a reason in the PR.
   - Every new table with workspace data gets RLS + a policy + grants to `graphrag_app` in its migration, and a case in `tests/test_rls.py`.
   - Every paid call (`chat_json`, `embed`) is preceded by `Budget.check` and followed by `Budget.record`.
   - Document text and model output are untrusted: delimit document text in prompts, validate model output with pydantic, check citations against the passages actually sent.
