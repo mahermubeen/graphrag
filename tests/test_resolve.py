@@ -223,3 +223,20 @@ def test_short_name_in_one_document_joins_the_graph(pool: Pool, two_workspaces: 
     r = qs.ask(ws, "Who leads the team that runs Project Beacon?", "graphrag")
     assert not r.refused and "Tomas Ekberg" in r.answer
     assert {c.title for c in r.citations} == {"teams.md", "projects.md"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        ("Teams", "team"),
+        ("services", "service"),
+        ("Databases", "database"),
+        ("companies", "company"),
+        ("status", "status"),
+        ("analysis", "analysis"),
+        ("access", "access"),
+        ("team", "team"),
+    ],
+)
+def test_entity_types_are_singular(raw: str, want: str) -> None:
+    assert Entity(name="x", type=raw).type == want

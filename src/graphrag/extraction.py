@@ -11,7 +11,7 @@ from typing import Any
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from graphrag.llm import ChatModel, LLMError, Usage
-from graphrag.normalize import norm_name
+from graphrag.normalize import norm_name, singular
 
 MAX_ENTITIES = 30
 MAX_RELATIONS = 40
@@ -88,7 +88,8 @@ class Entity(BaseModel):
     @field_validator("type")
     @classmethod
     def _type(cls, v: str) -> str:
-        return (" ".join(v.lower().split()) or "thing")[:50]
+        words = v.lower().split()
+        return (" ".join([*words[:-1], singular(words[-1])]) if words else "thing")[:50]
 
 
 class Relation(BaseModel):

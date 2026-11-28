@@ -45,7 +45,7 @@ flowchart LR
 7. Validate: pydantic shape, citations ⊆ sent IDs, else refusal. Record usage (tokens, cost) in the same tenant.
 
 ## Ingest lifecycle
-`pending` → (atomic claim, `processing_started_at` set) `processing` → `ready` or `failed`. Budget stops park the document back at `pending`. The worker returns documents stuck in `processing` for more than 15 minutes to `pending`. Each chunk gets `extracted_at` once extracted, so a retry never pays twice for the same chunk. Documents being processed can't be deleted (409).
+`pending` → (atomic claim, `processing_started_at` set) `processing` → `ready` or `failed`. Budget stops park the document back at `pending`. The worker returns documents stuck in `processing` for more than 15 minutes to `pending`. Each chunk gets `extracted_at` once extracted, so a retry never pays twice for the same chunk. Documents being processed can't be deleted (409). Uploading the same content as a `failed` document puts it back to `pending` (the retry path, e.g. after the provider's credit is topped up); already embedded chunks aren't paid for again.
 
 ## Entity resolution
 At ingest, each extracted entity resolves in order: its name or a validated model-suggested alias already names an entity → reuse it; its core name (without generic words like "team", "service") matches an entity of a compatible type → reuse it; otherwise create it. Aliases are stored in `entity_aliases` with their source (`name`, `llm`, `core`). At query time, entities whose aliases appear in the question also seed the graph walk. `graphrag merge-entities` applies the same rules to existing data. See ADR 0005.

@@ -31,7 +31,7 @@ from graphrag.config import get_settings
 from graphrag.db import admin_tx, make_pool
 from graphrag.documents import parse_upload, safe_title
 from graphrag.ingest import Ingestor
-from graphrag.llm import ChatModel, Embedder, LLMError, OpenRouterClient
+from graphrag.llm import ChatModel, Embedder, InsufficientCredits, LLMError, OpenRouterClient
 from graphrag.migrate import migrate
 from tests.fakes import FakeChat, FakeEmbedder
 
@@ -102,6 +102,8 @@ def recall(case: dict[str, Any], r: QueryResult) -> float | None:
 def run_case(qs: QueryService, ws: Any, case: dict[str, Any], mode: Mode) -> CaseResult:
     try:
         r = qs.ask(ws, case["question"], mode)
+    except InsufficientCredits:
+        raise  # not a property of the system under test: abort the run
     except LLMError as e:
         return CaseResult(case["id"], case["set"], mode, False, False, "", [], None, 0, Decimal(0), 0, str(e))
     return CaseResult(
@@ -174,6 +176,8 @@ def build(fake: bool) -> tuple[Any, ChatModel, Embedder, str]:
         settings.llm_timeout_s,
         embedding_model=settings.embedding_model,
         embedding_usd_per_mtok=settings.embedding_usd_per_mtok,
+        temperature=settings.temperature,
+        reasoning_effort=settings.reasoning_effort or None,
     )
     return pool, client, client, settings.answer_model
 
@@ -204,6 +208,10 @@ def main(argv: list[str] | None = None) -> int:
         sub = ingestor.submit(ws, safe_title(f.name), parse_upload(f.name, f.read_bytes()))
         status = ingestor.process(ws, sub.id)
         print(f"ingested {f.name}: {status}", file=sys.stderr)
+        if status != "ready":
+            # Scoring answers over a partial corpus would produce meaningless numbers.
+            print(f"ABORT: {f.name} is {status}: {_document_error(pool, ws, sub.id)}", file=sys.stderr)
+            return 2
     ingest_cost = _workspace_cost(pool, ws)
 
     qs = QueryService(
@@ -219,7 +227,11 @@ def main(argv: list[str] | None = None) -> int:
         graph_max_nodes=settings.graph_max_nodes,
     )
     cases = [c for c in load_cases() if not args.only or c["set"] == args.only]
-    results = [run_case(qs, ws, c, mode) for c in cases for mode in MODES]
+    try:
+        results = [run_case(qs, ws, c, mode) for c in cases for mode in MODES]
+    except InsufficientCredits:
+        print("ABORT: the OpenRouter account is out of credit; no results written", file=sys.stderr)
+        return 2
 
     date = f"{datetime.now(UTC):%Y-%m-%d}"
     summaries = [summarise(results, m) for m in MODES]
@@ -251,6 +263,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"\nwrote {out.relative_to(HERE.parent)}", file=sys.stderr)
     return 0
+
+
+def _document_error(pool: Any, ws: Any, document_id: Any) -> str:
+    with admin_tx(pool) as conn:
+        row = conn.execute(
+            "select error from documents where id = %s and workspace_id = %s", (document_id, ws)
+        ).fetchone()
+    return str(row["error"]) if row and row["error"] else "unknown error"
 
 
 def _workspace_cost(pool: Any, ws: Any) -> Decimal:

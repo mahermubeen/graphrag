@@ -129,3 +129,46 @@ def test_embedding_dimension_checked() -> None:
 def test_missing_key_refused() -> None:
     with pytest.raises(ValueError):
         OpenRouterClient("")
+
+
+@respx.mock
+def test_temperature_and_reasoning_only_sent_when_configured() -> None:
+    route = respx.post(f"{BASE}/chat/completions").mock(return_value=chat_ok({"a": 1}))
+    ask(client())
+    body = json.loads(route.calls[0].request.content)
+    assert "temperature" not in body and "reasoning" not in body
+    c = OpenRouterClient(
+        "sk-test", BASE, 5, http=httpx.Client(), sleep=lambda _: None, temperature=0.0, reasoning_effort="low"
+    )
+    ask(c)
+    body = json.loads(route.calls[1].request.content)
+    assert body["temperature"] == 0.0 and body["reasoning"] == {"effort": "low"}
+
+
+@respx.mock
+@pytest.mark.parametrize("content", ["", None, '{"answer": "trunc'])
+def test_truncated_output_is_a_clear_error(content: object) -> None:
+    respx.post(f"{BASE}/chat/completions").mock(
+        return_value=httpx.Response(
+            200, json={"choices": [{"finish_reason": "length", "message": {"content": content}}]}
+        )
+    )
+    with pytest.raises(LLMError, match="truncated"):
+        ask(client())
+
+
+@respx.mock
+def test_embedding_cost_prefers_the_reported_cost() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        n = len(json.loads(request.content)["input"])
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"index": i, "embedding": [0.0] * EMBEDDING_DIM} for i in range(n)],
+                "usage": {"prompt_tokens": 10, "cost": 0.0000012},
+            },
+        )
+
+    respx.post(f"{BASE}/embeddings").mock(side_effect=respond)
+    _, usage = client(Decimal("999")).embed(["a", "b"])
+    assert usage.cost_usd == Decimal("0.0000012")  # not the (absurd) configured estimate

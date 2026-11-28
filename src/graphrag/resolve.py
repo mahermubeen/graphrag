@@ -19,7 +19,7 @@ from collections import defaultdict
 
 from graphrag.db import Conn
 from graphrag.extraction import Entity
-from graphrag.normalize import norm_name
+from graphrag.normalize import norm_name, singular
 
 GENERIC_WORDS = frozenset(
     {
@@ -56,6 +56,7 @@ def core_name(norm: str) -> str:
 
 
 def types_compatible(a: str, b: str) -> bool:
+    a, b = singular(a), singular(b)  # also covers types stored before normalisation
     return a == b or a in GENERIC_TYPES or b in GENERIC_TYPES
 
 

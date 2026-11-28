@@ -15,8 +15,11 @@ from graphrag.answer import NOT_FOUND, QueryService
 from graphrag.budget import Budget, BudgetExceeded
 from graphrag.db import Conn, admin_tx, tenant_tx
 from graphrag.documents import parse_upload
+from graphrag.extraction import Entity
 from graphrag.ingest import Ingestor, reclaim_stale
-from graphrag.llm import LLMError
+from graphrag.llm import InsufficientCredits, LLMError
+from graphrag.resolve import question_aliases, resolve_entity
+from graphrag.retrieval import expand_graph
 from tests.conftest import Pool, TwoWorkspaces, one
 from tests.fakes import FakeChat, FakeEmbedder
 
@@ -290,3 +293,84 @@ def test_timestamps_are_utc(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
     with tenant_tx(pool, ws) as conn:
         tz = one(conn.execute("show timezone").fetchone())
     assert tz["TimeZone"] == "UTC"
+
+
+def test_graph_evidence_is_ranked_by_relevance_not_chunk_id(
+    pool: Pool, two_workspaces: TwoWorkspaces
+) -> None:
+    """Regression from the first live eval: with more candidate evidence chunks
+    than slots, lower-numbered but irrelevant chunks used to win."""
+    (ws, _), _ = two_workspaces
+    ing, qs, _, _ = make(pool, top_k=1)
+    noise = "\n\n".join(
+        f"## Dependency {i}\n\nBilling Service depends on Ledger{i} DB. Ledger{i} DB runs on Cluster{i}."
+        for i in range(6)
+    )
+    ingest_all(ing, ws, {"deps.md": f"# Dependencies\n\n{noise}"})  # ingested first: lowest chunk ids
+    ingest_all(ing, ws, {"incidents.md": INCIDENTS, "teams.md": TEAMS})
+    # The question doesn't name the incident, so the owner can only be reached
+    # through the graph: incident chunk -> Billing Service -> "Team Atlas owns ...".
+    q = "What team owns the service affected for 47 minutes after a database failover in March?"
+    r = qs.ask(ws, q, "graphrag")
+    assert r.retrieved[0]["title"] == "incidents.md"  # search found the incident
+    assert any(p["title"] == "teams.md" and p["via"] == "graph" for p in r.retrieved), r.retrieved
+    assert not r.refused and "Team Atlas" in r.answer
+
+
+def test_entities_named_in_the_question_anchor_the_evidence(
+    pool: Pool, two_workspaces: TwoWorkspaces
+) -> None:
+    """Regression from the second live eval: search ranked the wrong incident
+    first, so evidence near *its* service won. The question names INC-8; evidence
+    must follow INC-8 -> Search Service -> Team Harbor."""
+    (ws, _), _ = two_workspaces
+    ing, _, _, _ = make(pool)
+    two_incidents = (
+        "# Incidents\n\n## INC-7\n\nINC-7 affected Billing Service.\n\n"
+        "## INC-8\n\nINC-8 affected Search Service."
+    )
+    teams = (
+        "# Teams\n\n## Atlas\n\nTeam Atlas owns Billing Service.\n\n"
+        "## Harbor\n\nTeam Harbor owns Search Service."
+    )
+    ingest_all(ing, ws, {"incidents.md": two_incidents, "teams.md": teams})
+    with tenant_tx(pool, ws) as conn:
+        by_text = {
+            str(r["content"]): int(str(r["id"])) for r in conn.execute("select id, content from chunks")
+        }
+        inc7 = next(cid for text, cid in by_text.items() if "INC-7 affected" in text)
+        inc8 = next(cid for text, cid in by_text.items() if "INC-8 affected" in text)
+        _, extra = expand_graph(
+            conn,
+            [inc7, inc8],
+            2,
+            40,
+            1,
+            question_terms=question_aliases("Who owns the service INC-8 affected?"),
+        )
+    assert len(extra) == 1 and "Team Harbor owns Search Service" in extra[0].content
+
+
+def test_plural_entity_types_still_merge(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
+    """Regression from the second live eval: the model typed "Harbor" as "teams"."""
+    (ws, _), _ = two_workspaces
+    with tenant_tx(pool, ws) as conn:
+        team = resolve_entity(conn, Entity(name="Team Harbor", type="team"))
+        assert resolve_entity(conn, Entity(name="Harbor", type="Teams")) == team
+
+
+def test_uploading_a_failed_document_again_retries_it(pool: Pool, two_workspaces: TwoWorkspaces) -> None:
+    """Found in the live run: after the provider ran out of credit the document was
+    'failed', and re-uploading only returned the failed duplicate."""
+    (ws, _), _ = two_workspaces
+    chat = FakeChat()
+    chat.fail = InsufficientCredits("OpenRouter credit limit reached")
+    ing, _, _, _ = make(pool, chat=chat)
+    first = ing.submit(ws, "teams.md", parse_upload("teams.md", TEAMS.encode()))
+    assert ing.process(ws, first.id) == "failed"
+    chat.fail = None  # credit topped up
+    again = ing.submit(ws, "teams.md", parse_upload("teams.md", TEAMS.encode()))
+    assert again.id == first.id and again.created and again.status == "pending"
+    assert ing.process(ws, again.id) == "ready"
+    ready = ing.submit(ws, "teams.md", parse_upload("teams.md", TEAMS.encode()))
+    assert not ready.created and ready.status == "ready"  # a ready duplicate is still just a duplicate

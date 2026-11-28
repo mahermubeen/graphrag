@@ -64,6 +64,8 @@ class OpenRouterClient:
         *,
         embedding_model: str = "openai/text-embedding-3-small",
         embedding_usd_per_mtok: Decimal = Decimal("0.02"),
+        temperature: float | None = None,
+        reasoning_effort: str | None = None,
         max_retries: int = 2,
         http: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
@@ -77,6 +79,12 @@ class OpenRouterClient:
             "X-Title": "graphrag",
         }
         self._embedding_model = embedding_model
+        # Reasoning models (e.g. gpt-5-mini) reject `temperature`; with
+        # require_parameters every endpoint would be filtered out. Only send it
+        # when configured. `reasoning.effort` bounds hidden reasoning tokens,
+        # which count against max_tokens.
+        self._temperature = temperature
+        self._reasoning_effort = reasoning_effort
         self._embedding_price = embedding_usd_per_mtok
         self._max_retries = max_retries
         self._sleep = sleep
@@ -128,7 +136,7 @@ class OpenRouterClient:
     def chat_json(
         self, *, model: str, system: str, user: str, schema_name: str, schema: dict[str, Any], max_tokens: int
     ) -> tuple[dict[str, Any], Usage]:
-        body = {
+        body: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "response_format": {
@@ -138,13 +146,23 @@ class OpenRouterClient:
             # only route to providers that actually enforce the schema
             "provider": {"require_parameters": True},
             "max_tokens": max_tokens,
-            "temperature": 0,
         }
+        if self._temperature is not None:
+            body["temperature"] = self._temperature
+        if self._reasoning_effort:
+            body["reasoning"] = {"effort": self._reasoning_effort}
         data = self._post("/chat/completions", body)
         try:
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError) as e:
             raise LLMError("response has no message content") from e
+        finish = choice.get("finish_reason")
+        if finish == "length" or (content in (None, "") and finish):
+            raise LLMError(
+                f"model output was truncated (finish_reason={finish}, max_tokens={max_tokens});"
+                " raise max_tokens or lower the reasoning effort"
+            )
         if not isinstance(content, str):
             raise LLMError("message content is not text")
         try:
@@ -159,6 +177,8 @@ class OpenRouterClient:
     def embed(self, texts: list[str]) -> tuple[list[list[float]], Usage]:
         vectors: list[list[float]] = []
         prompt_tokens = 0
+        reported_cost = Decimal(0)
+        all_reported = True
         for i in range(0, len(texts), EMBED_BATCH):
             batch = texts[i : i + EMBED_BATCH]
             data = self._post("/embeddings", {"model": self._embedding_model, "input": batch})
@@ -173,7 +193,13 @@ class OpenRouterClient:
                 vectors.append([float(x) for x in vec])
             usage = data.get("usage") or {}
             prompt_tokens += int(usage.get("prompt_tokens") or usage.get("total_tokens") or 0)
-        cost = self._embedding_price * Decimal(prompt_tokens) / Decimal(1_000_000)
+            if isinstance(usage.get("cost"), int | float):
+                reported_cost += Decimal(str(usage["cost"]))
+            else:
+                all_reported = False
+        # Prefer the provider's reported cost; estimate from tokens if it's missing.
+        estimate = self._embedding_price * Decimal(prompt_tokens) / Decimal(1_000_000)
+        cost = reported_cost if all_reported else estimate
         return vectors, Usage(self._embedding_model, prompt_tokens, 0, cost)
 
 

@@ -72,11 +72,20 @@ class Ingestor:
             ).fetchone()
             if row is None:
                 existing = conn.execute(
-                    "select id, status from documents where content_hash = %s", (digest,)
+                    "select id, status from documents where content_hash = %s for update", (digest,)
                 ).fetchone()
                 if existing is None:
                     raise RuntimeError("document conflict but no existing row visible")
-                return Submitted(UUID(str(existing["id"])), str(existing["status"]), False)
+                existing_id = UUID(str(existing["id"]))
+                if existing["status"] == "failed":
+                    # Uploading the same content again is how a failed document is retried
+                    # (e.g. after the provider's credit was topped up). Chunks are kept;
+                    # only work not done yet (embeddings, extraction) runs again.
+                    conn.execute(
+                        "update documents set status = 'pending', error = null where id = %s", (existing_id,)
+                    )
+                    return Submitted(existing_id, "pending", True)
+                return Submitted(existing_id, str(existing["status"]), False)
             doc_id = UUID(str(row["id"]))
             with conn.cursor() as cur:
                 cur.executemany(

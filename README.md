@@ -2,7 +2,7 @@
 
 Ask questions across a team's documents and get answers that cite their sources, including questions whose answer is spread across several documents. Plain RAG retrieves the passages that look most like the question and misses the passage two hops away; this project also builds a knowledge graph from the documents and follows it to that passage, so an answer like *incident → affected service → owning team* comes back, and the eval harness measures how often each approach gets it right.
 
-> **Eval results:** see [EVALS.md](EVALS.md). The table is filled from a real run (`python -m evals.run`) with the model IDs, date and cost.
+> **Live eval (gpt-5-mini, 35 cases, top 3 passages):** multi-hop questions **11/12 with GraphRAG vs 7/12 with plain RAG**, retrieval recall 100% vs 92%; both modes 10/10 single-hop, 5/5 refusals. About $0.0005 per query and $0.035 to ingest the corpus. Details, what each run changed and known failures: [EVALS.md](EVALS.md).
 
 ## Why
 Company knowledge lives in many documents: team pages, service catalogues, incident logs, project plans. The questions people ask cross them: *"Who leads the team that owns the service hit by INC-2026-044?"* Keyword or vector search finds the incident and stops. GraphRAG extracts entities and relations at ingest (`INC-2026-044 -affected-> Search Service`, `Team Harbor -owns-> Search Service`, `Tomas Ekberg -leads-> Team Harbor`) and walks them at query time to collect the evidence.
@@ -16,7 +16,7 @@ Company knowledge lives in many documents: team pages, service catalogues, incid
 - **Hard budget caps:** kill switch, global monthly spend cap, per-workspace daily token quota (checked before every paid call), plus the OpenRouter key's own credit limit.
 - **Scoped API keys:** `read`, `write`, `query` (paid), `admin`; optional expiry; rotation with a grace period so clients switch without downtime; revocation; a key can't create a key with more scopes than it has, and the last admin key can't be revoked.
 - **Abuse limits:** API keys hashed at rest and never readable by the app role, Redis sliding-window rate limits per workspace (fail-closed on the paid query route), upload size and type checks by content, question length limit.
-- **Ops:** idempotent ingest per content hash, atomic job claim, a worker that also reclaims documents whose processing was interrupted, document deletion (chunks, relations and orphaned entities removed; cached answers invalidated), answer and embedding caches in Redis, `/healthz` and `/readyz`, RFC 9457 errors, a small UI.
+- **Ops:** idempotent ingest per content hash, atomic job claim, a worker that also reclaims documents whose processing was interrupted, retry of a failed document by uploading it again, document deletion (chunks, relations and orphaned entities removed; cached answers invalidated), answer and embedding caches in Redis, `/healthz` and `/readyz`, RFC 9457 errors, a small UI.
 
 ## Architecture
 ```mermaid
@@ -64,14 +64,14 @@ curl -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 ```
 Tests and evals:
 ```bash
-TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres uv run pytest   # 144 tests, fake models
+TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres uv run pytest   # 164 tests, fake models
 uv run python -m evals.run --fake    # check the harness without API calls
-uv run python -m evals.run           # real run: a few cents, capped by the budget settings
+uv run python -m evals.run           # real run: about $0.07, capped by the budget settings
 scripts/check.sh --full              # ruff, mypy --strict, tests, bandit, pip-audit, hadolint, RLS check, gitleaks
 ```
 
 ## Quality
-- **Tests (144):** chunker properties (Hypothesis), file checks by content, extraction filtering, citation validation and context escaping, OpenRouter client (retries, `Retry-After`, 402, timeouts, bad JSON, embedding dimensions), rate limiter, **RLS isolation** (reads, writes, moves, updates, deletes, DDL across tenants), the full pipeline on real Postgres including the multi-hop case RAG misses, budget caps, caching, and the HTTP API (auth, limits, error shapes, pagination, no internal errors leaked), **the restricted login role** (can't see rows after `RESET ROLE`, can't become the owner, read key hashes, run DDL or create roles), **API-key scopes, expiry, rotation and revocation**, and **entity resolution** (merges, non-merges, alias-only multi-hop).
+- **Tests (164):** chunker properties (Hypothesis), file checks by content, extraction filtering, citation validation and context escaping, OpenRouter client (retries, `Retry-After`, 402, timeouts, bad JSON, embedding dimensions), rate limiter, **RLS isolation** (reads, writes, moves, updates, deletes, DDL across tenants), the full pipeline on real Postgres including the multi-hop case RAG misses, budget caps, caching, and the HTTP API (auth, limits, error shapes, pagination, no internal errors leaked), **the restricted login role** (can't see rows after `RESET ROLE`, can't become the owner, read key hashes, run DDL or create roles), **API-key scopes, expiry, rotation and revocation**, and **entity resolution** (merges, non-merges, alias-only multi-hop).
 - **Evals:** [EVALS.md](EVALS.md). **Security:** [SECURITY.md](SECURITY.md).
 
 ## Limitations

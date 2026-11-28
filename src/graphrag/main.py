@@ -26,6 +26,8 @@ def build_services(settings: Settings) -> Services:
         settings.llm_timeout_s,
         embedding_model=settings.embedding_model,
         embedding_usd_per_mtok=settings.embedding_usd_per_mtok,
+        temperature=settings.temperature,
+        reasoning_effort=settings.reasoning_effort or None,
     )
     budget = Budget(pool, settings.monthly_budget_usd, settings.ai_enabled)
     rds = redis.Redis.from_url(settings.redis_url, socket_timeout=0.2, socket_connect_timeout=0.5)

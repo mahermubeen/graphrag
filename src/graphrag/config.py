@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -31,6 +32,10 @@ class Settings(BaseSettings):
     # Embedding responses don't report cost; estimate it from tokens.
     embedding_usd_per_mtok: Decimal = Decimal("0.02")
     llm_timeout_s: float = Field(default=60.0, gt=0, le=300)
+    # Only sent when set: reasoning models reject `temperature`.
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    # Bounds hidden reasoning tokens for reasoning models; empty string = don't send.
+    reasoning_effort: Literal["", "minimal", "low", "medium", "high"] = "low"
 
     # Limits and budget caps
     max_upload_bytes: int = Field(default=2_000_000, gt=0, le=50_000_000)

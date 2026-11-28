@@ -97,6 +97,7 @@ def expand_graph(
     max_extra_chunks: int,
     *,
     question_terms: list[str] | None = None,
+    question_embedding: list[float] | None = None,
 ) -> tuple[Subgraph, list[Passage]]:
     """Walk from the entities in the seed chunks, plus entities the question
     names directly (any alias matching a 1-4 word n-gram of the question)."""
@@ -125,7 +126,6 @@ def expand_graph(
     if not node_rows:
         return Subgraph(), []
     node_ids = [int(str(r["id"])) for r in node_rows]
-    depth_of = {int(str(r["id"])): int(str(r["depth"])) for r in node_rows}
 
     edge_rows = conn.execute(
         """
@@ -155,16 +155,28 @@ def expand_graph(
         ],
     )
 
-    # Evidence chunks for edges, closest to the question first, not already retrieved.
+    # Evidence chunks: those holding an edge of the subgraph, not already retrieved.
+    # Rank them by (1) how many hops the edge is from the question's anchor
+    # entities, (2) similarity to the question. The anchor is what the question
+    # names (alias match); if it names nothing, the entities of the best search hit.
+    # Found in the live evals: ranking by walk depth tied almost everything, and
+    # anchoring on the top hit alone failed when search ranked the wrong incident
+    # first even though the question named the right one.
+    named = _entities_named(conn, question_terms or [])
+    anchor = named or (_entities_of(conn, seed_chunk_ids[0]) if seed_chunk_ids else set())
+    hops = _hops_from(anchor, [(int(str(r["src_id"])), int(str(r["dst_id"]))) for r in edge_rows])
+    far = len(node_ids) + 1
     seen = set(seed_chunk_ids)
-    ranked: list[tuple[int, int]] = []
+    candidates: dict[int, tuple[int]] = {}
     for r in edge_rows:
         cid = int(str(r["chunk_id"]))
         if cid in seen:
             continue
-        seen.add(cid)
-        ranked.append((max(depth_of[int(str(r["src_id"]))], depth_of[int(str(r["dst_id"]))]), cid))
-    extra_ids = [cid for _, cid in sorted(ranked)[:max_extra_chunks]]
+        src, dst = int(str(r["src_id"])), int(str(r["dst_id"]))
+        key = (min(hops.get(src, far), hops.get(dst, far)),)
+        candidates[cid] = min(candidates.get(cid, key), key)
+    distance = _distances(conn, list(candidates), question_embedding)
+    extra_ids = sorted(candidates, key=lambda c: (*candidates[c], distance.get(c, 2.0), c))[:max_extra_chunks]
     if not extra_ids:
         return graph, []
     rows = conn.execute(
@@ -186,3 +198,49 @@ def expand_graph(
         if cid in by_id
     ]
     return graph, extra
+
+
+def _entities_of(conn: Conn, chunk_id: int) -> set[int]:
+    rows = conn.execute("select entity_id from chunk_entities where chunk_id = %s", (chunk_id,)).fetchall()
+    return {int(str(r["entity_id"])) for r in rows}
+
+
+def _distances(conn: Conn, chunk_ids: list[int], embedding: list[float] | None) -> dict[int, float]:
+    """Cosine distance of each chunk to the question (smaller = closer)."""
+    if not chunk_ids or embedding is None:
+        return {}
+    rows = conn.execute(
+        "select id, embedding <=> %s::vector as d from chunks where id = any(%s) and embedding is not null",
+        (embedding, chunk_ids),
+    ).fetchall()
+    return {int(str(r["id"])): float(str(r["d"])) for r in rows}
+
+
+def _entities_named(conn: Conn, terms: list[str]) -> set[int]:
+    if not terms:
+        return set()
+    rows = conn.execute(
+        "select distinct entity_id from entity_aliases"
+        " where alias_norm = any(%s) and source in ('name', 'llm')",
+        (terms,),
+    ).fetchall()
+    return {int(str(r["entity_id"])) for r in rows}
+
+
+def _hops_from(start: set[int], edges: list[tuple[int, int]]) -> dict[int, int]:
+    """Breadth-first hop counts from `start` over undirected edges."""
+    neighbours: dict[int, set[int]] = {}
+    for a, b in edges:
+        neighbours.setdefault(a, set()).add(b)
+        neighbours.setdefault(b, set()).add(a)
+    hops = dict.fromkeys(start, 0)
+    frontier = list(start)
+    while frontier:
+        nxt = []
+        for node in frontier:
+            for n in neighbours.get(node, ()):
+                if n not in hops:
+                    hops[n] = hops[node] + 1
+                    nxt.append(n)
+        frontier = nxt
+    return hops
