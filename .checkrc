@@ -1,0 +1,8 @@
+# Settings for scripts/check.sh (sourced as bash). All optional.
+# NPM_AUDIT_LEVEL=high          # low | moderate | high | critical
+# CHECK_SKIP="docker shell"     # stacks to skip: node mobile python go rust jvm dotnet php ruby dart docker shell terraform database client
+# CHECK_EXTRA_FAST=""           # extra command for every run
+# CHECK_EXTRA_FULL=""           # extra command for --full runs (e.g. "npm run test:e2e")
+# RLS_EXEMPT=""                 # tables allowed without row level security, e.g. "schema_migrations"
+# CLIENT_ENV_ALLOW=""           # client env vars reviewed and known to be public
+RLS_EXEMPT="schema_migrations"
