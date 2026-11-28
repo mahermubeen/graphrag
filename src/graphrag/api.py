@@ -15,7 +15,7 @@ from uuid import UUID
 import redis
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -213,6 +213,18 @@ def get_document(document_id: UUID, s: Svc, ws: Workspace) -> dict[str, Any]:
     if row is None:  # also what another workspace's ID looks like
         raise Problem(404, "Not found", "no such document")
     return {**row, "id": str(row["id"]), "created_at": _iso(row["created_at"])}
+
+
+@router.delete("/v1/documents/{document_id}", status_code=204)
+def delete_document(document_id: UUID, s: Svc, ws: Workspace) -> Response:
+    outcome = s.ingestor.delete(ws, document_id)
+    if outcome == "not_found":
+        raise Problem(404, "Not found", "no such document")
+    if outcome == "busy":
+        raise Problem(
+            409, "Conflict", "the document is being processed; try again shortly", {"Retry-After": "30"}
+        )
+    return Response(status_code=204)
 
 
 @router.post("/v1/query")

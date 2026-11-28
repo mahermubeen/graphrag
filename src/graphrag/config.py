@@ -8,7 +8,7 @@ from functools import lru_cache
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-EMBEDDING_DIM = 1536  # must match vector(1536) in migrations/0001_init.sql
+EMBEDDING_DIM = 1536  # must match vector(1536) in src/graphrag/migrations/0001_init.sql
 
 
 class Settings(BaseSettings):

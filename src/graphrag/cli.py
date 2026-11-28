@@ -16,6 +16,7 @@ from graphrag import auth
 from graphrag.config import get_settings
 from graphrag.db import Conn, system_tx
 from graphrag.documents import UnsupportedFile, parse_upload, safe_title
+from graphrag.ingest import reclaim_stale
 from graphrag.main import build_services
 from graphrag.migrate import migrate
 
@@ -77,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "worker":
         while True:
+            if reclaimed := reclaim_stale(s.pool):
+                print(f"reclaimed {reclaimed} interrupted document(s)", flush=True)
             for ws in pending_workspaces(s.pool):
                 for doc_id, status in s.ingestor.process_pending(ws):
                     print(f"{ws} {doc_id}: {status}", flush=True)

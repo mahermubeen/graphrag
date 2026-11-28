@@ -4,10 +4,10 @@
 - **What it is:** GraphRAG over a workspace's documents: hybrid search (Postgres full-text + pgvector) plus a knowledge graph in Postgres tables, answers from OpenRouter models with citations checked in code, compared against plain RAG by an eval harness.
 - **Stack:** Python 3.12, FastAPI, psycopg 3, Postgres 18 + pgvector, Redis, OpenRouter, uv.
 - **Run:** `uv sync` · `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres uv run pytest` · `uv run graphrag migrate` · `uv run graphrag create-workspace demo` · `uv run graphrag serve` · `uv run graphrag worker` · `uv run python -m evals.run [--fake]`
-- **Layout:** `src/graphrag/` (`api.py` routes, `ingest.py`, `retrieval.py`, `answer.py`, `extraction.py`, `llm.py` OpenRouter client, `budget.py`, `ratelimit.py`, `db.py`); `migrations/` (plain SQL); `tests/` (`fakes.py` for models); `evals/` (corpus, cases, harness, results); `docs/decisions/`.
-- **Never touch:** applied files in `migrations/` (add a new one), `uv.lock` by hand.
+- **Layout:** `src/graphrag/` (`api.py` routes, `ingest.py`, `retrieval.py`, `answer.py`, `extraction.py`, `llm.py` OpenRouter client, `budget.py`, `ratelimit.py`, `db.py`); `src/graphrag/migrations/` (plain SQL, shipped in the package); `tests/` (`fakes.py` for models); `evals/` (corpus, cases, harness, results); `docs/decisions/`.
+- **Never touch:** applied files in `src/graphrag/migrations/` (add a new one), `uv.lock` by hand.
 - **Project-specific rules:**
-  - Request-scoped queries go through `db.tenant_tx` (runs as `graphrag_app`, RLS on). `db.system_tx` bypasses RLS and is only for API-key lookup, global spend totals, the worker's workspace scan and admin CLI. Adding a new `system_tx` use needs a reason in the PR.
+  - Request-scoped queries go through `db.tenant_tx` (runs as `graphrag_app`, RLS on). `db.system_tx` bypasses RLS and is only for API-key lookup, global spend totals, the worker's workspace scan and stale-job reclaim (`ingest.reclaim_stale`), and admin CLI. Adding a new `system_tx` use needs a reason in the PR.
   - Every new table with workspace data gets RLS + a policy + grants to `graphrag_app` in its migration, and a case in `tests/test_rls.py`.
   - Every paid call (`chat_json`, `embed`) is preceded by `Budget.check` and followed by `Budget.record`.
   - Document text and model output are untrusted: delimit document text in prompts, validate model output with pydantic, check citations against the passages actually sent.

@@ -17,7 +17,7 @@ from psycopg_pool import ConnectionPool
 
 from graphrag.budget import Budget, BudgetExceeded
 from graphrag.chunking import chunk_text
-from graphrag.db import Conn, tenant_tx
+from graphrag.db import Conn, system_tx, tenant_tx
 from graphrag.documents import ParsedFile
 from graphrag.extraction import Extraction, extract
 from graphrag.llm import ChatModel, Embedder, LLMError
@@ -90,7 +90,7 @@ class Ingestor:
         """Embed and extract a pending document. Returns the final status."""
         with tenant_tx(self._pool, workspace_id) as conn:
             claimed = conn.execute(
-                "update documents set status = 'processing', error = null"
+                "update documents set status = 'processing', error = null, processing_started_at = now()"
                 " where id = %s and status = 'pending' returning title",
                 (document_id,),
             ).fetchone()
@@ -106,7 +106,10 @@ class Ingestor:
             log.warning("ingest failed", extra={"document_id": str(document_id), "error": str(e)})
             return self._fail(workspace_id, document_id, f"AI provider error: {e}")
         with tenant_tx(self._pool, workspace_id) as conn:
-            conn.execute("update documents set status = 'ready' where id = %s", (document_id,))
+            conn.execute(
+                "update documents set status = 'ready', processing_started_at = null where id = %s",
+                (document_id,),
+            )
         return "ready"
 
     def process_pending(self, workspace_id: UUID, limit: int = 20) -> list[tuple[UUID, str]]:
@@ -116,13 +119,34 @@ class Ingestor:
             ).fetchall()
         return [(UUID(str(r["id"])), self.process(workspace_id, UUID(str(r["id"])))) for r in rows]
 
+    def delete(self, workspace_id: UUID, document_id: UUID) -> str:
+        """Delete a document with its chunks, relations and now-orphaned entities.
+        Returns "deleted", "not_found" (none in this workspace) or "busy" (being
+        processed: deleting now would race the writer)."""
+        with tenant_tx(self._pool, workspace_id) as conn:
+            row = conn.execute(
+                "select status from documents where id = %s for update", (document_id,)
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if row["status"] == "processing":
+                return "busy"
+            conn.execute("delete from documents where id = %s", (document_id,))
+            # chunks, chunk_entities and relations cascade; entities are shared
+            # across documents, so remove only those no chunk mentions any more
+            conn.execute(
+                "delete from entities e"
+                " where not exists (select 1 from chunk_entities ce where ce.entity_id = e.id)"
+            )
+        return "deleted"
+
     def _fail(
         self, workspace_id: UUID, document_id: UUID, error: str, *, back_to_pending: bool = False
     ) -> str:
         status = "pending" if back_to_pending else "failed"
         with tenant_tx(self._pool, workspace_id) as conn:
             conn.execute(
-                "update documents set status = %s, error = %s where id = %s",
+                "update documents set status = %s, error = %s, processing_started_at = null where id = %s",
                 (status, error[:1000], document_id),
             )
         return status
@@ -151,7 +175,7 @@ class Ingestor:
             rows = conn.execute(
                 "select c.id, c.content, c.token_count from chunks c"
                 " where c.document_id = %s"
-                " and not exists (select 1 from chunk_entities ce where ce.chunk_id = c.id)"
+                " and c.extracted_at is null"
                 " order by c.ord",
                 (document_id,),
             ).fetchall()
@@ -160,6 +184,7 @@ class Ingestor:
             result, usage = extract(self._chat, self._extract_model, title, str(r["content"]))
             with tenant_tx(self._pool, workspace_id) as conn:
                 self._store_graph(conn, int(str(r["id"])), result)
+                conn.execute("update chunks set extracted_at = now() where id = %s", (r["id"],))
                 self._budget.record(conn, "extract", usage)
 
     @staticmethod
@@ -190,3 +215,17 @@ class Ingestor:
                 " values (app_workspace_id(), %s, %s, %s, %s) on conflict do nothing",
                 (ids[norm_name(rel.source)], ids[norm_name(rel.target)], rel.type, chunk_id),
             )
+
+
+def reclaim_stale(pool: ConnectionPool[Conn], older_than_minutes: int = 15) -> int:
+    """Put documents whose processing crashed back to pending, across all
+    workspaces (owner role on purpose; processing itself then runs under RLS)."""
+    with system_tx(pool) as conn:
+        cur = conn.execute(
+            "update documents set status = 'pending', processing_started_at = null,"
+            " error = 'processing was interrupted; retrying'"
+            " where status = 'processing'"
+            " and processing_started_at < now() - make_interval(mins => %s)",
+            (older_than_minutes,),
+        )
+    return cur.rowcount

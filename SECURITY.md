@@ -19,6 +19,7 @@ Please report privately via GitHub → Security → "Report a vulnerability". Do
 | XSS | The UI renders all model and document text with `textContent`; CSP with `frame-ancestors 'none'`, `nosniff`, `no-referrer`. |
 | Error leakage | RFC 9457 problem responses; unhandled errors return a generic 500 and are logged (`test_unhandled_errors_do_not_leak`). Provider errors are summarised. |
 | Resource exhaustion | `statement_timeout` 15 s, pool size cap, HTTP timeouts and retry caps to OpenRouter, Redis socket timeouts, subgraph depth and node caps. |
+| Data deletion | `DELETE /v1/documents/{id}` removes the document, its chunks, relations and entities no other document mentions; cached answers are keyed by the document-set version, so none survive the deletion (`test_deleting_a_document_invalidates_cached_answers`). |
 | Dependencies | `uv.lock`; pip-audit and bandit in the gate; Dependabot; CodeQL. |
 | Container | Slim image, non-root user, read-only filesystem in compose, Postgres and Redis not published, API bound to 127.0.0.1. |
 
@@ -29,4 +30,3 @@ Please report privately via GitHub → Security → "Report a vulnerability". Do
 ## Known gaps
 - The app switches role with `SET LOCAL ROLE`; a code-execution bug in the app could `RESET ROLE`. Production should connect with a separate login role that has no table ownership.
 - No per-key scopes (every key is full access to its workspace) and no key rotation endpoint yet.
-- The answer cache is keyed by question text; it's per workspace, but a cache entry outlives a deleted document by up to 10 minutes (there's no delete endpoint yet).

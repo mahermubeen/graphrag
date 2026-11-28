@@ -25,7 +25,7 @@ def make_pool(url: str, min_size: int = 1, max_size: int = 10) -> ConnectionPool
         url,
         min_size=min_size,
         max_size=max_size,
-        kwargs={"row_factory": dict_row, "options": "-c statement_timeout=15000"},
+        kwargs={"row_factory": dict_row, "options": "-c statement_timeout=15000 -c TimeZone=UTC"},
         configure=_configure,
         open=True,
     )
