@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# ai-repo-kit: managed file. Enabled with: git config core.hooksPath .githooks
+# Rejects AI attribution in commit messages: the human who commits is the author.
+set -uo pipefail
+msg_file="$1"
+hits=$(grep -v '^#' "$msg_file" | grep -inE '^co-authored-by:.*(claude|anthropic|copilot|cursor|openai|codex|gemini|devin)|generated with \[?(claude|cursor|copilot|codex)|noreply@(anthropic|openai|cursor)')
+if [ -n "$hits" ]; then
+  echo "commit-msg: AI attribution is not allowed in commit messages (see AGENTS.md > Never):" >&2
+  echo "$hits" | sed 's/^/  /' >&2
+  echo "Remove those lines and commit again." >&2
+  exit 1
+fi
+exit 0

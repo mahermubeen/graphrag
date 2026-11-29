@@ -49,6 +49,10 @@ hist=$(git log --all --diff-filter=A --name-only --format= | sort -u | grep -E '
 if [ -n "$hist" ]; then fail "sensitive files existed in an OLD commit (deleted now, still in history):"; echo "$hist" | indent
 else ok "no sensitive files anywhere in history"; fi
 
+ai=$(git log --all --format='%h %an <%ae> | %cn <%ce>%n%B' | grep -inE '^co-authored-by:.*(claude|anthropic|copilot|cursor|openai|codex|gemini|devin)|generated with \[?(claude|cursor|copilot|codex)|noreply@(anthropic|openai|cursor)' | sort -u)
+if [ -n "$ai" ]; then fail "AI attribution in commit history (rewrite the messages: git filter-branch --msg-filter, then force-push):"; echo "$ai" | indent
+else ok "no AI co-author trailers or \"Generated with\" lines in history"; fi
+
 printf '\n%s== 2. personal and internal data ==%s\n' "$B" "$N"
 emails=$(git grep -nIoE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- . "${EXCL[@]}" \
   | grep -viE '@([a-z0-9-]+\.)*(example|test|invalid|localhost)(\.[a-z]+)?$|@users\.noreply\.github\.com|@noreply\.|@anthropic\.com|@[0-9]x\.|\.(png|jpe?g|gif|svg|webp|avif|ico)$' \

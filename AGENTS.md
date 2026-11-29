@@ -45,6 +45,7 @@ These rules apply to every AI agent and human working in this repo. Details live
 - Edit generated files (lockfiles by hand, migrations already applied, codegen output, build output).
 - Run destructive or outward-facing commands (force-push, history rewrite, `DROP`, deleting data, deploying, sending email/messages, publishing packages) without the user's explicit go-ahead.
 - Say something works without having run it.
+- Add AI attribution anywhere: no `Co-Authored-By:` trailer for an AI tool or bot (Claude, Copilot, Cursor, Codex, Gemini, ...), no "Generated with ..." line in commits or PR descriptions, no AI tool email as author or committer, no "written by AI" comments in code. The human who commits is the only author. `.githooks/commit-msg` rejects these trailers and `scripts/public-ready.sh` fails on them in history.
 
 ### Where the rules are
 | Topic | File |
