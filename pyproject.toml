@@ -25,13 +25,13 @@ graphrag = "graphrag.cli:main"
 dev = [
   "pytest>=8.3",
   "respx>=0.21",
-  "hypothesis>=6.120",
+  "hypothesis>=6.170.27",
   "fakeredis[lua]>=2.41.0",
   "ruff>=0.8",
   "mypy>=1.13",
   "bandit>=1.8",
   "pip-audit>=2.7",
-  "httpx2>=2.16",
+  "httpx2>=2.17.0",
 ]
 
 [build-system]
